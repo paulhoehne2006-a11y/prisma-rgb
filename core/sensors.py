@@ -14,6 +14,17 @@ from . import color as color_mod
 
 log = logging.getLogger("prisma.sensors")
 
+# Set by app.py once the UI server answers. PortAudio/WASAPI initialisation and the winrt/NVML
+# imports hold the GIL for a long time (seconds when several audio clients start at once), so the
+# sensors start them only after startup; the timeout covers use without app.py (tests, tools).
+startup_done = threading.Event()
+
+
+def wait_startup(extra=0.0, timeout=15.0):
+    startup_done.wait(timeout)
+    if extra:
+        time.sleep(extra)
+
 
 class SystemSensor:
     def __init__(self):
@@ -50,6 +61,9 @@ class AudioSensor:
         self.device_id = None  # loopback device name; None = Windows default output
         self.active_device = None
         self._devices = []
+        self.devices_version = 0  # bumped whenever the device list changes (UI reloads it)
+        self._enum_t = 0.0
+        self._enum_busy = False
         self._want = False
         self._viz_until = 0.0
         self._running = False
@@ -62,8 +76,24 @@ class AudioSensor:
         threading.Thread(target=self._enumerate, daemon=True, name="audio-enum").start()
 
     # ------------------------------------------------------------ devices
-    def _enumerate(self):
-        time.sleep(0.8)  # let the UI server come up first (startup latency)
+    def _enumerate(self, startup=True):
+        if startup:
+            wait_startup(0.2)
+        self._enum_busy = True
+        self._enum_t = time.monotonic()
+        try:
+            self._enumerate_now()
+        finally:
+            self._enum_busy = False
+
+    def rescan(self, min_age=5.0):
+        """Re-read the device list in the background (headphones plugged in etc.), rate limited."""
+        if self._enum_busy or time.monotonic() - self._enum_t < min_age:
+            return False
+        threading.Thread(target=self._enumerate, args=(False,), daemon=True, name="audio-enum").start()
+        return True
+
+    def _enumerate_now(self):
         try:
             import pyaudiowpatch as pa
         except Exception as e:
@@ -78,7 +108,9 @@ class AudioSensor:
                 for lb in p.get_loopback_device_info_generator():
                     name = lb["name"].replace(" [Loopback]", "")
                     out.append({"id": name, "name": name, "is_default": default in lb["name"]})
-                self._devices = out
+                if out != self._devices:
+                    self._devices = out
+                    self.devices_version += 1
             finally:
                 p.terminate()
         except Exception as e:
@@ -130,6 +162,7 @@ class AudioSensor:
         return loopbacks[0] if loopbacks else spk
 
     def _run(self):
+        wait_startup()
         try:
             import pyaudiowpatch as pa
         except Exception as e:
@@ -208,7 +241,7 @@ class GpuSensor:
                 "name": self.name, "source": self.source}
 
     def _loop(self):
-        time.sleep(1.0)
+        wait_startup(0.4)
         try:
             import pynvml
             pynvml.nvmlInit()
@@ -275,7 +308,7 @@ class MediaSensor:
                 "status": self.status, "colors": list(self.colors)}
 
     def _loop(self):
-        time.sleep(1.2)
+        wait_startup(0.6)
         try:
             import asyncio
             from winrt.windows.media.control import \

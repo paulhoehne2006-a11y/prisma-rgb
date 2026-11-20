@@ -264,7 +264,20 @@ async function handleFrame(f) {
     refreshing = true;
     try { await refresh(); if (!['settings', 'schedule'].includes(UI.page) && !UI.dragging) renderPage(); } finally { refreshing = false; }
   }
+  if (S && f.adv !== undefined && f.adv !== UI.adv) { UI.adv = f.adv; reloadAudioDevices(); }
   updateChrome();
+}
+// The loopback device list is read in the background after startup and on rescan; when its
+// version changes, reload it and update every device selector in place.
+async function reloadAudioDevices(rescan = false) {
+  try {
+    S.audio_devices = await api('audio_devices', rescan);
+    for (const sel of $$('[data-audiodev]')) {
+      if (document.activeElement === sel) continue;  // do not close an open dropdown
+      const tmp = document.createElement('div'); tmp.innerHTML = audioSelectHtml();
+      sel.innerHTML = tmp.firstElementChild.innerHTML; sel.value = S.settings.audio_device || '';
+    }
+  } catch (e) { /* keep the old list */ }
 }
 // fallback transport: HTTP polling (only while the WebSocket is unavailable)
 async function poll() {
@@ -353,7 +366,13 @@ function updateChrome() {
     S.settings.ambilight.enabled = FRAME.ambilight.enabled;
     for (const t of $$('[data-testid="ambilight-toggle"]')) t.checked = FRAME.ambilight.enabled;
   }
-  if (FRAME.scene !== S.settings.active_scene && !UI.dragging && Date.now() - (UI.sceneT || 0) > 900) { S.settings.active_scene = FRAME.scene; if (UI.page === 'scenes' || UI.page === 'studio') { if (UI.page === 'studio') UI.editId = FRAME.scene; renderPage(); } }
+  if (FRAME.scene !== S.settings.active_scene && !UI.dragging && Date.now() - (UI.sceneT || 0) > 900) {
+    if (FRAME.scene && !scene(FRAME.scene)) {  // created elsewhere (API, import, second window): load it first
+      if (!UI.sceneRefresh) UI.sceneRefresh = refresh().then(() => { if (UI.page === 'scenes' || UI.page === 'studio') renderPage(); }).catch(() => {}).finally(() => { UI.sceneRefresh = null; });
+    } else {
+      S.settings.active_scene = FRAME.scene; if (UI.page === 'scenes' || UI.page === 'studio') renderPage();
+    }
+  }
 }
 
 /* ===================================================================
@@ -439,7 +458,7 @@ function pageScenes() {
   <div class="filters">${cats.map(c => `<button class="chip ${UI.cat === c ? 'on' : ''}" data-cat="${esc(c)}">${esc(c)}</button>`).join('')}
     <div class="grow"></div><label class="search">${icon('search')}<input id="q" placeholder="Szene suchen …" value="${esc(UI.q)}"></label></div>
   <div class="scene-grid">${list.map(sceneCard).join('')}
-    <div class="scene new" data-act="new-scene"><div>${icon('plus')}Neue Szene</div></div></div>`;
+    ${q ? (list.length ? '' : '<p class="dim">Keine Szene gefunden.</p>') : `<div class="scene new" data-act="new-scene"><div>${icon('plus')}Neue Szene</div></div>`}</div>`;
 }
 function sceneCard(sc) {
   const cols = sceneColors(sc), on = S.settings.active_scene === sc.id, fav = S.favorites.includes(sc.id);
@@ -453,15 +472,22 @@ function sceneCard(sc) {
 /* ===================================================================
    PAGE: STUDIO
    =================================================================== */
+// The Studio always edits the active scene. The active scene is authoritative (it may be changed by
+// the API, hotkeys or automation); only an explicit choice here (edit / duplicate / new / picker)
+// activates another scene, flagged by UI.editPending.
 function editScene() {
-  let sc = scene(UI.editId) || scene(S.settings.active_scene) || S.scenes[0];
+  const sc = (UI.editPending && scene(UI.editId)) || scene(S.settings.active_scene) || scene(UI.editId) || S.scenes[0];
   if (sc) UI.editId = sc.id;
   return sc;
 }
+function editAndActivate(id) { UI.editId = id; UI.editPending = true; UI.layerId = null; }
 function pageStudio() {
   const sc = editScene();
   if (!sc) return `<div class="empty">Keine Szene vorhanden.</div>`;
-  if (S.settings.active_scene !== sc.id) { api('set_scene', sc.id); S.settings.active_scene = sc.id; UI.sceneT = Date.now(); }
+  if (UI.editPending) {
+    UI.editPending = false;
+    if (S.settings.active_scene !== sc.id) { api('set_scene', sc.id); S.settings.active_scene = sc.id; UI.sceneT = Date.now(); }
+  }
   trackScene(sc);
   let ly = sc.layers.find(l => l.id === UI.layerId) || sc.layers[0];
   UI.layerId = ly ? ly.id : null;
@@ -1105,11 +1131,18 @@ function autoStateText(st) {
   return parts.join(' · ');
 }
 let autoT = null;
-function saveAuto(patch, rerender = true) {
+const autoDirty = new Set();
+// Sends only the fields changed here (patch keys plus `field` for in-place list edits), so a change
+// made elsewhere in the meantime (API, hotkey, second window) is not overwritten by a stale copy.
+function saveAuto(patch, rerender = true, field = null) {
   Object.assign(autoCfg(), patch);
+  Object.keys(patch).forEach(k => autoDirty.add(k));
+  if (field) autoDirty.add(field);
   clearTimeout(autoT);
   autoT = setTimeout(async () => {
-    try { const r = await api('set_automation', autoCfg()); if (r) S.settings.automation = r; if (rerender && UI.page === 'schedule') renderPage(); }
+    const a = autoCfg(), send = {};
+    autoDirty.forEach(k => { send[k] = a[k]; }); autoDirty.clear();
+    try { const r = await api('set_automation', send); if (r) S.settings.automation = r; if (rerender && UI.page === 'schedule') renderPage(); }
     catch (e) { toast(e.message, true); }
   }, 60);
   if (rerender) renderPage();
@@ -1306,8 +1339,8 @@ document.addEventListener('click', async e => {
   if (d.fav !== undefined && t.matches('[data-fav]')) { e.stopPropagation(); const on = !S.favorites.includes(d.fav); S.favorites = await api('set_favorite', d.fav, on); renderQuick(); if (UI.page === 'scenes') renderPage(); return; }
   if (d.scene && t.matches('[data-scene]')) { S.settings.active_scene = d.scene; S.settings.power = true; UI.sceneT = UI.powerT = Date.now(); await api('set_scene', d.scene); renderQuick(); renderMaster(); if (UI.page === 'scenes') renderPage(); return; }
   if (d.cat) { UI.cat = d.cat; return renderPage(); }
-  if (d.edit) { UI.editId = d.edit; UI.layerId = null; UI.tab = 'effect'; return go('studio'); }
-  if (d.dup) { const s = await api('duplicate_scene', d.dup); await refresh(); UI.editId = s.id; UI.layerId = null; toast('Szene dupliziert'); return go('studio'); }
+  if (d.edit) { editAndActivate(d.edit); UI.tab = 'effect'; return go('studio'); }
+  if (d.dup) { const s = await api('duplicate_scene', d.dup); await refresh(); editAndActivate(s.id); toast('Szene dupliziert'); return go('studio'); }
   if (d.layer && !e.target.closest('.switch')) { UI.layerId = d.layer; return renderPage(); }
   if (d.tab) { UI.tab = d.tab; return renderPage(); }
   if (d.fx) {
@@ -1355,7 +1388,7 @@ function zoneCtx(t) { const dv = device(t.closest('[data-dev]').dataset.dev); co
 async function action(a, t) {
   const sc = editScene();
   switch (a) {
-    case 'new-scene': { const s = await api('new_scene', 'Neue Szene'); await refresh(); UI.editId = s.id; UI.layerId = null; UI.tab = 'effect'; return go('studio'); }
+    case 'new-scene': { const s = await api('new_scene', 'Neue Szene'); await refresh(); editAndActivate(s.id); UI.tab = 'effect'; return go('studio'); }
     case 'add-layer': {
       const l = { id: Math.random().toString(16).slice(2, 12), target: { type: 'fans' }, effect: 'rotor', params: await api('effect_defaults', 'rotor'), span: 'zone', blend: 'normal', opacity: 1, enabled: true, paint: {} };
       sc.layers.push(l); UI.layerId = l.id; UI.tab = 'effect'; return saveScene(true);
@@ -1396,12 +1429,12 @@ async function action(a, t) {
     case 'auto-add-app': {
       const a = autoCfg(), proc = (($('#newProc') || {}).value || '').trim();
       a.app_rules.push({ process: proc, scene: S.settings.active_scene || (S.scenes[0] && S.scenes[0].id), enabled: true });
-      UI.newProc = ''; return saveAuto({});
+      UI.newProc = ''; return saveAuto({}, true, 'app_rules');
     }
     case 'auto-add-hk': {
       const h = UI.newHk; if (!h.combo) return toast('Erst ins Feld klicken und die Tastenkombination drücken', true);
       autoCfg().hotkeys.push({ combo: h.combo, action: h.action, scene: h.action === 'scene' ? (h.scene || (S.scenes[0] && S.scenes[0].id)) : null, enabled: true });
-      UI.newHk = { ...h, combo: '' }; return saveAuto({});
+      UI.newHk = { ...h, combo: '' }; return saveAuto({}, true, 'hotkeys');
     }
     case 'upd-check': S.update = await api('update_check'); return renderPage();
     case 'upd-install': S.update = await api('update_install'); toast('Update wird installiert …'); return renderPage();
@@ -1430,7 +1463,7 @@ document.addEventListener('input', e => {
 });
 document.addEventListener('change', async e => {
   const t = e.target, d = t.dataset;
-  if (t.id === 'scenePick') { UI.editId = t.value; UI.layerId = null; return renderPage(); }
+  if (t.id === 'scenePick') { editAndActivate(t.value); return renderPage(); }
   if (d.lyen) { const ly = editScene().layers.find(l => l.id === d.lyen); ly.enabled = t.checked; return saveScene(true); }
   if (d.bool) return setParam(d.bool, t.checked, true);
   if (d.tgt) { const ly = curLayer(); ly.target[d.tgt] = d.tgt === 'zone' ? +t.value : t.value; if (d.tgt === 'key' && ly.target.type === 'zone') ly.target.zone = 0; return saveScene(true); }
@@ -1470,8 +1503,8 @@ document.addEventListener('click', async e => {
     await refresh(); toast('Gerät entfernt'); return renderPage();
   }
   if (d.found !== undefined) { const f = UI.found[+d.found]; UI.found.splice(+d.found, 1); return backendAdd({ ...UI.bk, ...f, leds: UI.bk.leds }); }
-  if (d.ruleDel !== undefined) { const a = autoCfg(); a.app_rules.splice(+t.closest('[data-rule]').dataset.rule, 1); return saveAuto({}); }
-  if (d.hkDel !== undefined) { const a = autoCfg(); a.hotkeys.splice(+t.closest('[data-hk]').dataset.hk, 1); return saveAuto({}); }
+  if (d.ruleDel !== undefined) { const a = autoCfg(); a.app_rules.splice(+t.closest('[data-rule]').dataset.rule, 1); return saveAuto({}, true, 'app_rules'); }
+  if (d.hkDel !== undefined) { const a = autoCfg(); a.hotkeys.splice(+t.closest('[data-hk]').dataset.hk, 1); return saveAuto({}, true, 'hotkeys'); }
 }, true);
 
 document.addEventListener('input', e => {
@@ -1486,7 +1519,7 @@ document.addEventListener('input', e => {
   if (d.bk) { UI.bk[d.bk] = t.value; return; }
   if (t.id === 'newProc') { UI.newProc = t.value; return; }
   if (d.ambset === 'smoothing') { t.nextElementSibling.textContent = t.value + '%'; throttle('ambsm', () => setAmb({ smoothing: +t.value / 100 }), 120); return; }
-  if (d.auto === 'idle_dim') { t.nextElementSibling.textContent = t.value + '%'; autoCfg().idle_dim = +t.value; throttle('autodim', () => saveAuto({}, false), 200); return; }
+  if (d.auto === 'idle_dim') { t.nextElementSibling.textContent = t.value + '%'; autoCfg().idle_dim = +t.value; throttle('autodim', () => saveAuto({}, false, 'idle_dim'), 200); return; }
 });
 
 document.addEventListener('change', async e => {
@@ -1517,12 +1550,12 @@ document.addEventListener('change', async e => {
     if (d.auto === 'idle_action' && v === 'scene' && !autoCfg().idle_scene) patch.idle_scene = (scene('night') || S.scenes[0] || {}).id || null;
     return saveAuto(patch);
   }
-  if (d.appProc !== undefined) { autoCfg().app_rules[+t.closest('[data-rule]').dataset.rule].process = t.value.trim(); return saveAuto({}, false); }
-  if (d.ruleScene !== undefined) { autoCfg().app_rules[+t.closest('[data-rule]').dataset.rule].scene = t.value || null; return saveAuto({}, false); }
-  if (d.ruleEn !== undefined) { autoCfg().app_rules[+t.closest('[data-rule]').dataset.rule].enabled = t.checked; return saveAuto({}, false); }
-  if (d.hkAction !== undefined) { const h = autoCfg().hotkeys[+t.closest('[data-hk]').dataset.hk]; h.action = t.value; if (t.value === 'scene' && !h.scene) h.scene = S.scenes[0] && S.scenes[0].id; return saveAuto({}); }
-  if (d.hkScene !== undefined) { autoCfg().hotkeys[+t.closest('[data-hk]').dataset.hk].scene = t.value || null; return saveAuto({}, false); }
-  if (d.hkEn !== undefined) { autoCfg().hotkeys[+t.closest('[data-hk]').dataset.hk].enabled = t.checked; return saveAuto({}); }
+  if (d.appProc !== undefined) { autoCfg().app_rules[+t.closest('[data-rule]').dataset.rule].process = t.value.trim(); return saveAuto({}, false, 'app_rules'); }
+  if (d.ruleScene !== undefined) { autoCfg().app_rules[+t.closest('[data-rule]').dataset.rule].scene = t.value || null; return saveAuto({}, false, 'app_rules'); }
+  if (d.ruleEn !== undefined) { autoCfg().app_rules[+t.closest('[data-rule]').dataset.rule].enabled = t.checked; return saveAuto({}, false, 'app_rules'); }
+  if (d.hkAction !== undefined) { const h = autoCfg().hotkeys[+t.closest('[data-hk]').dataset.hk]; h.action = t.value; if (t.value === 'scene' && !h.scene) h.scene = S.scenes[0] && S.scenes[0].id; return saveAuto({}, true, 'hotkeys'); }
+  if (d.hkScene !== undefined) { autoCfg().hotkeys[+t.closest('[data-hk]').dataset.hk].scene = t.value || null; return saveAuto({}, false, 'hotkeys'); }
+  if (d.hkEn !== undefined) { autoCfg().hotkeys[+t.closest('[data-hk]').dataset.hk].enabled = t.checked; return saveAuto({}, true, 'hotkeys'); }
   if (d.newhk) { UI.newHk[d.newhk] = t.value; if (d.newhk === 'action') renderPage(); return; }
   if (d.devMaxfps !== undefined) { const dv = device(t.closest('[data-dev]').dataset.dev); const v = clamp(+t.value || 0, 0, 240); dv.cfg.max_fps = v; return api('set_device', dv.key, { max_fps: v }); }
 });
@@ -1545,6 +1578,11 @@ document.addEventListener('keydown', e => {
 });
 
 /* ------------------------------------------------------------ pointer: layer drag & drop, spatial canvas, paint */
+// opening an audio device selector re-reads the device list (new headphones etc.); the result
+// arrives through the frame's device-list version and reloadAudioDevices()
+document.addEventListener('focusin', e => {
+  if (e.target.matches && e.target.matches('[data-audiodev]')) api('audio_devices', true).catch(() => {});
+});
 document.addEventListener('pointerdown', e => {
   if (e.button !== 0) return;
   const t = e.target;

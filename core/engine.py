@@ -56,10 +56,13 @@ def blend_layers(dst, src, mode="normal", opacity=1.0, src_alpha=None):
         return dst_f.copy()
 
     mode_n = mode.lower() if isinstance(mode, str) else "normal"
-    if sa is not None:
-        a = sa * np.float32(op)
-    elif mode_n == "alpha":
+    if mode_n == "alpha":
+        # luminance key (black = transparent), combined with the layer's own coverage mask if any
         a = np.clip(np.max(src_f, axis=1, keepdims=True), 0.0, 1.0) * np.float32(op)
+        if sa is not None:
+            a = a * sa
+    elif sa is not None:
+        a = sa * np.float32(op)
     else:
         a = np.float32(op)
 

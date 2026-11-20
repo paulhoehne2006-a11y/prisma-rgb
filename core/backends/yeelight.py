@@ -1,13 +1,20 @@
 """Yeelight LAN control (TCP JSON-RPC on port 55443).
 
-Yeelight bulbs accept roughly one command per second outside music mode, so colour updates are
-capped at 1 Hz; power changes are sent immediately.
+Yeelight bulbs allow about 60 commands per minute outside music mode. A token bucket (burst of
+BURST commands, refilled at 1 per second) keeps the average at <= 1 Hz. Gradual changes (animated
+effects) are paced at one command per second so the burst stays available; a clear jump such as a
+scene change may use the burst and reaches the bulb immediately. Power changes are always sent.
 """
 import json
 import socket
 import time
 
 from .base import LanDriver, mean_color
+
+BURST = 5.0      # commands that may be sent back to back (bulb quota: ~60 per minute)
+REFILL = 1.0     # tokens per second (= long-term command rate)
+JUMP_RGB = 48    # max channel difference that counts as a jump (uses the burst)
+JUMP_BRIGHT = 20
 
 
 class YeelightDriver(LanDriver):
@@ -20,7 +27,9 @@ class YeelightDriver(LanDriver):
         self._next_connect = 0.0
         super().__init__(cfg)
         self.rate_cap = 0.0  # handled per command below (power is urgent, colour is throttled)
-        self._last_color_t = 0.0
+        self._tokens = BURST
+        self._tok_t = time.monotonic()
+        self._last_cmd_t = 0.0
 
     def _connect(self):
         if self.sock is not None:
@@ -50,11 +59,22 @@ class YeelightDriver(LanDriver):
             self._close()
             raise
 
+    def _take_token(self, force=False):
+        now = time.monotonic()
+        self._tokens = min(BURST, self._tokens + (now - self._tok_t) * REFILL)
+        self._tok_t = now
+        if self._tokens >= 1.0 or force:
+            self._tokens -= 1.0
+            self._last_cmd_t = now
+            return True
+        return False
+
     def _push(self, rgb_u8):
         r, g, b = mean_color(rgb_u8)
         m = max(r, g, b)
         want_on = m > 2
         if want_on != self.power:
+            self._take_token(force=True)
             self._cmd("set_power", ["on" if want_on else "off", "sudden", 0])
             self.power = want_on
         if not want_on:
@@ -62,22 +82,29 @@ class YeelightDriver(LanDriver):
         # colour and brightness separately: the bulb renders hue at full value and dims via set_bright
         rgb = (int(r * 255 / m), int(g * 255 / m), int(b * 255 / m))
         bright = max(1, min(100, int(round(m / 255 * 100))))
-        now = time.monotonic()
-        if now - self._last_color_t < 1.0:
-            with self._cv:  # retry later with the newest frame
-                if self._latest is None:
-                    self._latest = rgb_u8
-            time.sleep(min(0.25, 1.0 - (now - self._last_color_t)))
-            return False
+        pending = []
         if rgb != self.rgb:
-            self._cmd("set_rgb", [(rgb[0] << 16) | (rgb[1] << 8) | rgb[2], "smooth", 300])
-            self.rgb = rgb
-            self._last_color_t = now
-        elif bright != self.bright:
-            self._cmd("set_bright", [bright, "smooth", 300])
-            self.bright = bright
-            self._last_color_t = now
-        return True
+            pending.append("rgb")
+        if bright != self.bright:
+            pending.append("bright")
+        jump = (self.rgb is None or max(abs(a - b) for a, b in zip(rgb, self.rgb)) >= JUMP_RGB
+                or self.bright is None or abs(bright - self.bright) >= JUMP_BRIGHT)
+        for what in pending:
+            paced = jump or time.monotonic() - self._last_cmd_t >= 1.0 / REFILL
+            if not paced or not self._take_token():
+                with self._cv:  # deferred: wake up on the next frame (or retry this one shortly)
+                    if self._latest is None and not self.closed:
+                        self._cv.wait(timeout=0.1)
+                    if self._latest is None:
+                        self._latest = rgb_u8
+                return False
+            if what == "rgb":
+                self._cmd("set_rgb", [(rgb[0] << 16) | (rgb[1] << 8) | rgb[2], "smooth", 300])
+                self.rgb = rgb
+            else:
+                self._cmd("set_bright", [bright, "smooth", 300])
+                self.bright = bright
+        return bool(pending)
 
     def _close(self):
         if self.sock is not None:

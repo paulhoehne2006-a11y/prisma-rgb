@@ -152,6 +152,9 @@ def main():
     url = f"http://127.0.0.1:{port}/?token={token}"
     log.info("UI at %s", url.split("?")[0])
 
+    from core import sensors as _sensors
+    _sensors.startup_done.set()  # UI server is up: heavy sensor initialisation may start now
+
     url_file = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--url-file=")), "")
     if url_file:
         try:

@@ -46,8 +46,8 @@ def _rect(r):
             return d
     w = max(0.02, min(1.0, f("w", 0.2)))
     h = max(0.02, min(1.0, f("h", 0.2)))
-    x = max(0.0, min(1.0 - w, f("x", 0.0)))
-    y = max(0.0, min(1.0 - h, f("y", 0.0)))
+    x = max(0.0, min(1.0, f("x", 0.0)))
+    y = max(0.0, min(1.0, f("y", 0.0)))
     rot = f("rotation", 0.0) % 360.0
     return {"x": round(x, 4), "y": round(y, 4), "w": round(w, 4), "h": round(h, 4), "rotation": round(rot, 2)}
 
@@ -135,6 +135,7 @@ class Api:
             "level": round(level if math.isfinite(level) else 0.0, 3),
             "bands": [round(float(b), 3) for b in bands],
             "beat": bool(getattr(self.engine, "last_beat", False)),
+            "adv": int(getattr(self.audio, "devices_version", 0)),
             "ambilight": self.ambilight.frame_info() if self.ambilight else {"enabled": False},
             "active_app": auto.active_app if auto else None,
             "locked": bool(auto.locked) if auto else False,
@@ -151,6 +152,26 @@ class Api:
         return cached[1]
 
     # ---------------------------------------------------------------- 2D canvas
+    # Calls that change what is rendered. Over HTTP they return only after the engine has rendered
+    # (and sent to all devices) a frame that reflects the change, so a client that reads /api/frame,
+    # the WebSocket or a LAN device right after the call sees the new state (read-your-writes).
+    RENDER_MUTATIONS = frozenset({
+        "set_device_layout", "set_ambilight", "set_audio_device", "set_automation", "trigger_hotkey",
+        "backend_add", "backend_remove", "set_scene", "save_scene", "new_scene", "duplicate_scene",
+        "import_scene", "delete_scene", "reset_scenes", "set_settings", "set_power", "set_device",
+        "set_zone", "resize_zone", "set_schedule",
+    })
+
+    def _await_frame(self, frames=2, timeout=0.25):
+        """Block until the render loop finished ``frames`` more frames (one may already be in flight)."""
+        eng = self.engine
+        cv = getattr(eng, "frame_cv", None)
+        if cv is None:
+            return
+        with cv:
+            target = eng.frame_seq + frames
+            cv.wait_for(lambda: eng.frame_seq >= target, timeout)
+
     def set_device_layout(self, key, rect):
         d = self.backend.get(key)
         if not d or not isinstance(rect, dict):
@@ -175,7 +196,10 @@ class Api:
         return st
 
     # ---------------------------------------------------------------- sensors
-    def audio_devices(self):
+    def audio_devices(self, rescan=False):
+        """Current loopback devices; ``rescan`` re-reads them in the background (result via frame 'adv')."""
+        if rescan and hasattr(self.audio, "rescan"):
+            self.audio.rescan()
         return self.audio.devices() if hasattr(self.audio, "devices") else []
 
     def set_audio_device(self, dev_id=None):
@@ -572,6 +596,8 @@ def serve(api, ui_dir, port=0):
                 if not isinstance(args, list):
                     args = [args]
                 res = getattr(api, name)(*args)
+                if name in Api.RENDER_MUTATIONS:
+                    api._await_frame()
                 self._send(200, json.dumps({"ok": True, "result": res}, ensure_ascii=False).encode("utf-8"))
             except (ApiError, TypeError, json.JSONDecodeError) as e:
                 self._send(400, json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8"))
