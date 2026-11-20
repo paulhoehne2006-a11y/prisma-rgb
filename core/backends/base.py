@@ -71,6 +71,7 @@ class LanDriver:
         self._latest = None
         self._last_pushed = None
         self._last_push_t = 0.0
+        self._pushing = False
         self._cv = threading.Condition()
         self.rate_cap = RATE_CAPS.get(self.kind, 0.0)
         if self.threaded:
@@ -90,6 +91,11 @@ class LanDriver:
         with self._cv:
             self._latest = rgb_u8.copy()
             self._cv.notify()
+
+    @property
+    def idle(self):
+        """No frame waiting and none being sent (a rate-limited driver may stay busy for a while)."""
+        return self.closed or (self._latest is None and not self._pushing)
 
     def close(self):
         self.closed = True
@@ -114,6 +120,7 @@ class LanDriver:
                 if self.closed:
                     return
                 frame, self._latest = self._latest, None
+                self._pushing = True
             if self.rate_cap:
                 wait = 1.0 / self.rate_cap - (time.monotonic() - self._last_push_t)
                 if wait > 0:
@@ -132,7 +139,10 @@ class LanDriver:
             except Exception as e:  # offline device: keep trying, never crash
                 self.status, self.error = "offline", str(e)
                 log.debug("%s push failed: %s", self.kind, e)
+                self._pushing = False
                 time.sleep(1.0)
+            finally:
+                self._pushing = False
 
     def _push(self, rgb_u8):  # pragma: no cover - abstract
         raise NotImplementedError

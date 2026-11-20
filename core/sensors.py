@@ -20,6 +20,11 @@ log = logging.getLogger("prisma.sensors")
 startup_done = threading.Event()
 
 
+# PortAudio's global initialise/terminate is not thread safe: two threads creating PyAudio() at the
+# same time (device list + capture) trip a native assertion that aborts the whole process.
+PA_LOCK = threading.Lock()
+
+
 def wait_startup(extra=0.0, timeout=15.0):
     startup_done.wait(timeout)
     if extra:
@@ -99,6 +104,10 @@ class AudioSensor:
         except Exception as e:
             self.available, self.error = False, f"Audio nicht verfügbar: {e}"
             return
+        with PA_LOCK:
+            self._enum_locked(pa)
+
+    def _enum_locked(self, pa):
         try:
             p = pa.PyAudio()
             try:
@@ -169,10 +178,17 @@ class AudioSensor:
             self.available, self.error = False, f"Audio nicht verfügbar: {e}"
             self._running = False
             return
-        p = pa.PyAudio()
         stream = None
         try:
-            spk = self._pick(p, pa)
+            with PA_LOCK:
+                p = pa.PyAudio()
+        except Exception as e:
+            self.error = f"Audio-Fehler: {e}"
+            self._running = False
+            return
+        try:
+            with PA_LOCK:
+                spk = self._pick(p, pa)
             self.active_device = spk["name"].replace(" [Loopback]", "")
             rate = int(spk["defaultSampleRate"])
             ch = max(1, int(spk["maxInputChannels"]))
@@ -182,8 +198,9 @@ class AudioSensor:
             edges = np.geomspace(30, 16000, self.BANDS + 1)
             idx = [np.where((freqs >= edges[i]) & (freqs < edges[i + 1]))[0] for i in range(self.BANDS)]
             buf = np.zeros(2048, np.float32)
-            stream = p.open(format=pa.paFloat32, channels=ch, rate=rate, input=True,
-                            input_device_index=spk["index"], frames_per_buffer=n)
+            with PA_LOCK:
+                stream = p.open(format=pa.paFloat32, channels=ch, rate=rate, input=True,
+                                input_device_index=spk["index"], frames_per_buffer=n)
             self.error = ""
             while self._want and not self._restart:
                 data = np.frombuffer(stream.read(n, exception_on_overflow=False), dtype=np.float32)
@@ -213,9 +230,10 @@ class AudioSensor:
             time.sleep(2)
         finally:
             try:
-                if stream:
-                    stream.close()
-                p.terminate()
+                with PA_LOCK:
+                    if stream:
+                        stream.close()
+                    p.terminate()
             except Exception:
                 pass
             self._running = False

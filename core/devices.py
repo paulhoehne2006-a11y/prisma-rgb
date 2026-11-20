@@ -240,6 +240,14 @@ class Backend:
         if self.lan:
             self.version += 1
 
+    def lan_idle(self):
+        """True when every network driver has sent its latest frame."""
+        for dev in list(self.lan.values()):
+            drv = getattr(dev, "driver", None)
+            if drv is not None and not getattr(drv, "idle", True):
+                return False
+        return True
+
     def lan_list(self):
         from .backends import KINDS
         out = []

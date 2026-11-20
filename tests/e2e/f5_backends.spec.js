@@ -112,7 +112,8 @@ test.describe('F5: Multi-Protocol LAN Backends & Demo Rig', () => {
       await prismaApp.rpc('set_scene', 'wled_green');
 
       await wled.waitForPackets(3, 5000);
-      const matchingPkt = wled.packets.find(
+      // newest matching packet: earlier ones may still carry the previous (animated) scene
+      const matchingPkt = [...wled.packets].reverse().find(
         (p) => (p.proto === 2 || p.proto === 4) && p.leds.length === 12 && Math.abs(p.leds[0][1] - 255) <= 2
       );
       expect(matchingPkt).toBeTruthy();

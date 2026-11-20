@@ -427,6 +427,9 @@ test.describe('F1: 2D Spatial Canvas, Blend Modes, Matrix & Legacy Compat', () =
       ).toBe(true);
 
       await guardedPage.reload();
+      // let the reloaded page finish its WebSocket handshake before the server is killed;
+      // a handshake cut off mid-way is logged by the browser itself as a console error
+      await expect(guardedPage.locator('[data-testid="ws-status"]')).toContainText('Live');
       await app.stop({ keepHome: true });
 
       const restarted = await startPrisma({ prismaHome: home });

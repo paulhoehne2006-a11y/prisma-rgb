@@ -9,7 +9,7 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
 async function api(name, ...args) {
-  const r = await fetch('/api/' + name, { method: 'POST', headers: { 'X-Prisma-Token': TOKEN, 'Content-Type': 'application/json' }, body: JSON.stringify(args) });
+  const r = await fetch('/api/' + name, { method: 'POST', headers: { 'X-Prisma-Token': TOKEN, 'X-Prisma-Sync': '0', 'Content-Type': 'application/json' }, body: JSON.stringify(args) });
   const j = await r.json();
   if (!j.ok) throw new Error(j.error || 'Fehler');
   return j.result;
@@ -79,7 +79,8 @@ function targetLabel(t) {
    =================================================================== */
 let spin = 0;
 function zoneOffset(dev, zi) { let o = 0; for (let i = 0; i < zi; i++) o += dev.zones[i].leds; return o; }
-function rgbAt(bytes, i) { return bytes ? [bytes[i * 3], bytes[i * 3 + 1], bytes[i * 3 + 2]] : [0, 0, 0]; }
+// out-of-range reads (LED count just changed, frame not yet updated) give black instead of NaN
+function rgbAt(bytes, i) { return bytes ? [bytes[i * 3] | 0, bytes[i * 3 + 1] | 0, bytes[i * 3 + 2] | 0] : [0, 0, 0]; }
 const css = c => `rgb(${c[0] | 0},${c[1] | 0},${c[2] | 0})`;
 const lum = c => (c[0] * .3 + c[1] * .59 + c[2] * .11) / 255;
 
@@ -480,8 +481,29 @@ function editScene() {
   if (sc) UI.editId = sc.id;
   return sc;
 }
-function editAndActivate(id) { UI.editId = id; UI.editPending = true; UI.layerId = null; }
+async function editAndActivate(id) {
+  UI.editId = id; UI.editPending = true; UI.layerId = null;
+  if (S.settings.active_scene !== id && scene(id)) {
+    S.settings.active_scene = id; UI.sceneT = Date.now();
+    try { await api('set_scene', id); } catch (e) { toast(e.message, true); }
+  }
+}
+// While a scene is being created/duplicated the Studio shows a placeholder, so nothing typed or
+// clicked in that moment can land on the previously shown scene.
+async function createScene(fn, msg) {
+  UI.creating = true; UI.tab = 'effect'; UI.sceneT = Date.now();
+  if (UI.page === 'studio') renderPage();
+  try {
+    const s = await fn();
+    await refresh();
+    await editAndActivate(s.id);
+    if (msg) toast(msg);
+  } catch (e) { toast(e.message, true); }
+  finally { UI.creating = false; }
+  return go('studio');
+}
 function pageStudio() {
+  if (UI.creating) return `<div class="empty">Szene wird angelegt …</div>`;
   const sc = editScene();
   if (!sc) return `<div class="empty">Keine Szene vorhanden.</div>`;
   if (UI.editPending) {
@@ -1130,21 +1152,28 @@ function autoStateText(st) {
   if (st.active_app) parts.push('Vordergrund: ' + esc(st.active_app));
   return parts.join(' · ');
 }
-let autoT = null;
 const autoDirty = new Set();
 // Sends only the fields changed here (patch keys plus `field` for in-place list edits), so a change
 // made elsewhere in the meantime (API, hotkey, second window) is not overwritten by a stale copy.
+// Sent right away (not debounced) and strictly in order, so a click here is never applied after a
+// change that happened later elsewhere. Rapid input (slider) is throttled by its caller.
+let autoQ = Promise.resolve();
 function saveAuto(patch, rerender = true, field = null) {
   Object.assign(autoCfg(), patch);
   Object.keys(patch).forEach(k => autoDirty.add(k));
   if (field) autoDirty.add(field);
-  clearTimeout(autoT);
-  autoT = setTimeout(async () => {
-    const a = autoCfg(), send = {};
-    autoDirty.forEach(k => { send[k] = a[k]; }); autoDirty.clear();
-    try { const r = await api('set_automation', send); if (r) S.settings.automation = r; if (rerender && UI.page === 'schedule') renderPage(); }
+  const a = autoCfg(), send = {};
+  autoDirty.forEach(k => { send[k] = a[k]; }); autoDirty.clear();
+  const body = JSON.parse(JSON.stringify(send));  // snapshot: later local edits go in their own request
+  autoQ = autoQ.then(async () => {
+    try {
+      const r = await api('set_automation', body);
+      if (r && !autoDirty.size && autoQ === mine) S.settings.automation = r;  // newer edits pending: keep them
+      if (rerender && UI.page === 'schedule' && autoQ === mine) renderPage();
+    }
     catch (e) { toast(e.message, true); }
-  }, 60);
+  });
+  const mine = autoQ;
   if (rerender) renderPage();
 }
 function comboFromEvent(e) {
@@ -1339,8 +1368,8 @@ document.addEventListener('click', async e => {
   if (d.fav !== undefined && t.matches('[data-fav]')) { e.stopPropagation(); const on = !S.favorites.includes(d.fav); S.favorites = await api('set_favorite', d.fav, on); renderQuick(); if (UI.page === 'scenes') renderPage(); return; }
   if (d.scene && t.matches('[data-scene]')) { S.settings.active_scene = d.scene; S.settings.power = true; UI.sceneT = UI.powerT = Date.now(); await api('set_scene', d.scene); renderQuick(); renderMaster(); if (UI.page === 'scenes') renderPage(); return; }
   if (d.cat) { UI.cat = d.cat; return renderPage(); }
-  if (d.edit) { editAndActivate(d.edit); UI.tab = 'effect'; return go('studio'); }
-  if (d.dup) { const s = await api('duplicate_scene', d.dup); await refresh(); editAndActivate(s.id); toast('Szene dupliziert'); return go('studio'); }
+  if (d.edit) { await editAndActivate(d.edit); UI.tab = 'effect'; return go('studio'); }
+  if (d.dup) return createScene(() => api('duplicate_scene', d.dup, true), 'Szene dupliziert');
   if (d.layer && !e.target.closest('.switch')) { UI.layerId = d.layer; return renderPage(); }
   if (d.tab) { UI.tab = d.tab; return renderPage(); }
   if (d.fx) {
@@ -1388,7 +1417,7 @@ function zoneCtx(t) { const dv = device(t.closest('[data-dev]').dataset.dev); co
 async function action(a, t) {
   const sc = editScene();
   switch (a) {
-    case 'new-scene': { const s = await api('new_scene', 'Neue Szene'); await refresh(); editAndActivate(s.id); UI.tab = 'effect'; return go('studio'); }
+    case 'new-scene': return createScene(() => api('new_scene', 'Neue Szene', true));
     case 'add-layer': {
       const l = { id: Math.random().toString(16).slice(2, 12), target: { type: 'fans' }, effect: 'rotor', params: await api('effect_defaults', 'rotor'), span: 'zone', blend: 'normal', opacity: 1, enabled: true, paint: {} };
       sc.layers.push(l); UI.layerId = l.id; UI.tab = 'effect'; return saveScene(true);
@@ -1463,7 +1492,7 @@ document.addEventListener('input', e => {
 });
 document.addEventListener('change', async e => {
   const t = e.target, d = t.dataset;
-  if (t.id === 'scenePick') { editAndActivate(t.value); return renderPage(); }
+  if (t.id === 'scenePick') { await editAndActivate(t.value); return renderPage(); }
   if (d.lyen) { const ly = editScene().layers.find(l => l.id === d.lyen); ly.enabled = t.checked; return saveScene(true); }
   if (d.bool) return setParam(d.bool, t.checked, true);
   if (d.tgt) { const ly = curLayer(); ly.target[d.tgt] = d.tgt === 'zone' ? +t.value : t.value; if (d.tgt === 'key' && ly.target.type === 'zone') ly.target.zone = 0; return saveScene(true); }

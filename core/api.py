@@ -168,9 +168,15 @@ class Api:
         cv = getattr(eng, "frame_cv", None)
         if cv is None:
             return
+        import time as _t
+        deadline = _t.monotonic() + timeout
         with cv:
             target = eng.frame_seq + frames
             cv.wait_for(lambda: eng.frame_seq >= target, timeout)
+        # ...and until the network drivers have sent it (bounded: rate limits may hold a frame back)
+        lan_idle = getattr(self.backend, "lan_idle", None)
+        while lan_idle is not None and not lan_idle() and _t.monotonic() < deadline:
+            _t.sleep(0.005)
 
     def set_device_layout(self, key, rect):
         d = self.backend.get(key)
@@ -275,14 +281,16 @@ class Api:
         self.engine.invalidate()
         return s
 
-    def new_scene(self, name="Neue Szene"):
+    def new_scene(self, name="Neue Szene", activate=False):
         layer = {"id": new_id(), "target": {"type": "all"}, "effect": "wave", "params": defaults("wave"),
                  "span": "group", "enabled": True}
         s = self.store.upsert_scene({"id": new_id(), "name": name, "category": "Eigene", "desc": "",
                                      "layers": [layer], "builtin": False})
+        if activate:
+            self.set_scene(s["id"])
         return s
 
-    def duplicate_scene(self, sid):
+    def duplicate_scene(self, sid, activate=False):
         src = self.store.scene(sid)
         if not src:
             return None
@@ -290,7 +298,10 @@ class Api:
         s["id"], s["name"], s["builtin"], s["category"] = new_id(), src["name"] + " (Kopie)", False, "Eigene"
         for ly in s["layers"]:
             ly["id"] = new_id()
-        return self.store.upsert_scene(s)
+        s = self.store.upsert_scene(s)
+        if activate:  # one request: the UI creates and switches atomically
+            self.set_scene(s["id"])
+        return s
 
     def import_scene(self, scene):
         scene = copy.deepcopy(scene)
@@ -488,10 +499,17 @@ class Api:
     def conflicts(self):
         import psutil
         found = {}
-        for p in psutil.process_iter(["name"]):
-            n = (p.info.get("name") or "").rsplit(".", 1)[0]
-            if n in CONFLICTS:
-                found[n] = CONFLICTS[n]
+        try:
+            # processes may vanish or deny access while the list is walked; that must not fail the call
+            for p in psutil.process_iter(["name"]):
+                try:
+                    n = (p.info.get("name") or "").rsplit(".", 1)[0]
+                except Exception:
+                    continue
+                if n in CONFLICTS:
+                    found[n] = CONFLICTS[n]
+        except Exception as e:
+            log.debug("conflicts: %s", e)
         return [{"name": k, "label": v} for k, v in found.items()]
 
     def kill_conflicts(self, names):
@@ -596,7 +614,8 @@ def serve(api, ui_dir, port=0):
                 if not isinstance(args, list):
                     args = [args]
                 res = getattr(api, name)(*args)
-                if name in Api.RENDER_MUTATIONS:
+                # the own UI receives changes live and opts out with X-Prisma-Sync: 0
+                if name in Api.RENDER_MUTATIONS and self.headers.get("X-Prisma-Sync") != "0":
                     api._await_frame()
                 self._send(200, json.dumps({"ok": True, "result": res}, ensure_ascii=False).encode("utf-8"))
             except (ApiError, TypeError, json.JSONDecodeError) as e:

@@ -30,6 +30,7 @@ class YeelightDriver(LanDriver):
         self._tokens = BURST
         self._tok_t = time.monotonic()
         self._last_cmd_t = 0.0
+        self._prev = None  # (rgb, bright) of the previous frame, to tell a jump from an animation
 
     def _connect(self):
         if self.sock is not None:
@@ -87,8 +88,12 @@ class YeelightDriver(LanDriver):
             pending.append("rgb")
         if bright != self.bright:
             pending.append("bright")
-        jump = (self.rgb is None or max(abs(a - b) for a, b in zip(rgb, self.rgb)) >= JUMP_RGB
-                or self.bright is None or abs(bright - self.bright) >= JUMP_BRIGHT)
+        # a jump is a sudden change from one frame to the next (scene switch, power, hotkey);
+        # animations change gradually and are paced at 1 Hz so they never drain the burst
+        prev, self._prev = self._prev, (rgb, bright)
+        jump = (self.rgb is None or prev is None
+                or max(abs(a - b) for a, b in zip(rgb, prev[0])) >= JUMP_RGB
+                or abs(bright - prev[1]) >= JUMP_BRIGHT)
         for what in pending:
             paced = jump or time.monotonic() - self._last_cmd_t >= 1.0 / REFILL
             if not paced or not self._take_token():
