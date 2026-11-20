@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import numpy as np
+import psutil  # imported once here: a first import from two request threads at once can fail
 
 from .color import PALETTES, palette_colors
 from .effects import effect_catalog, defaults, EFFECTS
@@ -497,7 +498,6 @@ class Api:
 
     # ---------------------------------------------------------------- conflicts / system
     def conflicts(self):
-        import psutil
         found = {}
         try:
             # processes may vanish or deny access while the list is walked; that must not fail the call
@@ -513,7 +513,6 @@ class Api:
         return [{"name": k, "label": v} for k, v in found.items()]
 
     def kill_conflicts(self, names):
-        import psutil
         killed = []
         for p in psutil.process_iter(["name"]):
             n = (p.info.get("name") or "").rsplit(".", 1)[0]

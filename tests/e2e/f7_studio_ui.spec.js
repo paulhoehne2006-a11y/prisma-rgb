@@ -314,6 +314,10 @@ test.describe('F7: Upgraded Studio UI & Interactive Workflows', () => {
     await guardedPage.locator('[data-testid="nav-studio"]').click();
     await guardedPage.locator(`button[data-dup="${scId}"]`).click();
 
+    // the click starts an async request; wait for the duplicate to become active
+    await expect
+      .poll(async () => (await prismaApp.rpc('state')).settings.active_scene, { timeout: 5000 })
+      .not.toBe(scId);
     const dupId = (await prismaApp.rpc('state')).settings.active_scene;
     expect(dupId).not.toBe(scId);
 
