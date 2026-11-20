@@ -1,9 +1,16 @@
-"""System and audio sensors feeding the reactive effects."""
+"""System, audio, GPU and now-playing sensors feeding the reactive effects.
+
+Every sensor degrades gracefully: when the hardware/API is missing it reports ``available = False``
+and neutral values (zeros, empty strings, ``None`` temperatures) instead of raising.
+"""
+import io
 import logging
 import threading
 import time
 
 import numpy as np
+
+from . import color as color_mod
 
 log = logging.getLogger("prisma.sensors")
 
@@ -15,7 +22,10 @@ class SystemSensor:
         threading.Thread(target=self._loop, daemon=True, name="sys-sensor").start()
 
     def _loop(self):
-        import psutil
+        try:
+            import psutil
+        except Exception:
+            return
         while True:
             try:
                 c = psutil.cpu_percent(interval=0.5) / 100
@@ -26,7 +36,7 @@ class SystemSensor:
 
 
 class AudioSensor:
-    """WASAPI loopback capture of whatever is playing; started only when an audio effect is active."""
+    """WASAPI loopback capture of whatever is playing; started only when an audio effect or the visualizer needs it."""
     BANDS = 16
 
     def __init__(self):
@@ -37,24 +47,87 @@ class AudioSensor:
         self.available = True
         self.error = ""
         self.gain = 1.0
+        self.device_id = None  # loopback device name; None = Windows default output
+        self.active_device = None
+        self._devices = []
         self._want = False
+        self._viz_until = 0.0
         self._running = False
+        self._restart = False
         self._beat_flag = False
         self._peak = 1e-3
         self._bass_avg = 0.0
         self._last_beat = 0.0
         self._lock = threading.Lock()
+        threading.Thread(target=self._enumerate, daemon=True, name="audio-enum").start()
 
+    # ------------------------------------------------------------ devices
+    def _enumerate(self):
+        time.sleep(0.8)  # let the UI server come up first (startup latency)
+        try:
+            import pyaudiowpatch as pa
+        except Exception as e:
+            self.available, self.error = False, f"Audio nicht verfügbar: {e}"
+            return
+        try:
+            p = pa.PyAudio()
+            try:
+                wasapi = p.get_host_api_info_by_type(pa.paWASAPI)
+                default = p.get_device_info_by_index(wasapi["defaultOutputDevice"])["name"]
+                out = []
+                for lb in p.get_loopback_device_info_generator():
+                    name = lb["name"].replace(" [Loopback]", "")
+                    out.append({"id": name, "name": name, "is_default": default in lb["name"]})
+                self._devices = out
+            finally:
+                p.terminate()
+        except Exception as e:
+            self.error = f"Audiogeräte nicht lesbar: {e}"
+            log.info(self.error)
+
+    def devices(self):
+        return [dict(d) for d in self._devices]
+
+    def set_device(self, dev_id):
+        dev_id = None if dev_id in (None, "", "default") else str(dev_id)
+        if dev_id != self.device_id:
+            self.device_id = dev_id
+            if self._running:
+                self._restart = True
+        return dev_id
+
+    # ------------------------------------------------------------ lifecycle
     def want(self, on):
+        on = bool(on) or time.monotonic() < self._viz_until
         if on and not self._running and self.available:
             self._running = True
+            self._restart = False
             threading.Thread(target=self._run, daemon=True, name="audio").start()
         self._want = on
+
+    def keep_alive(self, seconds=3.0):
+        """The UI visualizer is open: keep capturing for a few seconds even without audio effects."""
+        self._viz_until = time.monotonic() + seconds
 
     def consume_beat(self):
         with self._lock:
             b, self._beat_flag = self._beat_flag, False
         return b
+
+    def _pick(self, p, pa):
+        wasapi = p.get_host_api_info_by_type(pa.paWASAPI)
+        loopbacks = list(p.get_loopback_device_info_generator())
+        if self.device_id:
+            for lb in loopbacks:
+                if self.device_id in lb["name"]:
+                    return lb
+        spk = p.get_device_info_by_index(wasapi["defaultOutputDevice"])
+        if spk.get("isLoopbackDevice"):
+            return spk
+        for lb in loopbacks:
+            if spk["name"] in lb["name"]:
+                return lb
+        return loopbacks[0] if loopbacks else spk
 
     def _run(self):
         try:
@@ -66,13 +139,8 @@ class AudioSensor:
         p = pa.PyAudio()
         stream = None
         try:
-            wasapi = p.get_host_api_info_by_type(pa.paWASAPI)
-            spk = p.get_device_info_by_index(wasapi["defaultOutputDevice"])
-            if not spk.get("isLoopbackDevice"):
-                for lb in p.get_loopback_device_info_generator():
-                    if spk["name"] in lb["name"]:
-                        spk = lb
-                        break
+            spk = self._pick(p, pa)
+            self.active_device = spk["name"].replace(" [Loopback]", "")
             rate = int(spk["defaultSampleRate"])
             ch = max(1, int(spk["maxInputChannels"]))
             n = 1024
@@ -84,18 +152,20 @@ class AudioSensor:
             stream = p.open(format=pa.paFloat32, channels=ch, rate=rate, input=True,
                             input_device_index=spk["index"], frames_per_buffer=n)
             self.error = ""
-            while self._want:
+            while self._want and not self._restart:
                 data = np.frombuffer(stream.read(n, exception_on_overflow=False), dtype=np.float32)
                 mono = data.reshape(-1, ch).mean(axis=1)
                 buf = np.concatenate([buf[len(mono):], mono])
                 spec = np.abs(np.fft.rfft(buf * win))
                 bands = np.array([spec[i].mean() if len(i) else 0 for i in idx], np.float32)
                 bands = np.log1p(bands * 4)
-                self._peak = max(self._peak * 0.995, bands.max(), 1e-3)
-                norm = np.clip(bands / self._peak, 0, 1) * self.gain
-                self.bands = np.maximum(norm, self.bands * 0.82)
-                rms = float(np.sqrt(np.mean(mono ** 2)))
-                self.level = max(min(1.0, rms * 6 * self.gain), self.level * 0.85)
+                self._peak = max(self._peak * 0.995, float(bands.max()), 1e-3)
+                gain = max(0.0, float(self.gain))
+                norm = np.clip(np.clip(bands / self._peak, 0, 1) * gain, 0, 1)
+                self.bands = np.nan_to_num(np.maximum(norm, self.bands * 0.82)).astype(np.float32)
+                rms = float(np.sqrt(np.mean(mono ** 2))) if len(mono) else 0.0
+                lvl = min(1.0, rms * 6 * gain)
+                self.level = float(max(lvl, self.level * 0.85)) if np.isfinite(lvl) else 0.0
                 bass = float(norm[:3].mean())
                 self.bass = bass
                 now = time.time()
@@ -116,5 +186,143 @@ class AudioSensor:
             except Exception:
                 pass
             self._running = False
-            self.bands[:] = 0
+            self.bands = np.zeros(self.BANDS, np.float32)
             self.level = self.bass = 0.0
+            if self._restart and self._want:
+                self.want(True)
+
+
+class GpuSensor:
+    """GPU load/temperature via NVIDIA NVML; reports a neutral, unavailable state everywhere else."""
+
+    def __init__(self):
+        self.available = False
+        self.util = 0.0
+        self.temp_c = None
+        self.name = None
+        self.source = "nicht verfügbar"
+        threading.Thread(target=self._loop, daemon=True, name="gpu-sensor").start()
+
+    def status(self):
+        return {"available": self.available, "util": float(self.util), "temp_c": self.temp_c,
+                "name": self.name, "source": self.source}
+
+    def _loop(self):
+        time.sleep(1.0)
+        try:
+            import pynvml
+            pynvml.nvmlInit()
+            h = pynvml.nvmlDeviceGetHandleByIndex(0)
+            name = pynvml.nvmlDeviceGetName(h)
+            self.name = name.decode() if isinstance(name, bytes) else str(name)
+            self.source = "nvml"
+        except Exception as e:
+            self.source = "nicht verfügbar (keine NVIDIA-GPU/NVML)"
+            log.info("GPU sensor unavailable: %s", e)
+            return
+        while True:
+            try:
+                u = float(pynvml.nvmlDeviceGetUtilizationRates(h).gpu)
+                self.util = max(0.0, min(100.0, u))
+                try:
+                    t = float(pynvml.nvmlDeviceGetTemperature(h, pynvml.NVML_TEMPERATURE_GPU))
+                    self.temp_c = t if t > 0 else None
+                except Exception:
+                    self.temp_c = None
+                self.available = True
+            except Exception as e:
+                self.available, self.util, self.temp_c = False, 0.0, None
+                log.debug("nvml read failed: %s", e)
+            time.sleep(1.0)
+
+
+def cover_colors(img_bytes, k=5):
+    """Dominant, reasonably saturated colours of an album cover as #rrggbb strings."""
+    from PIL import Image
+    im = Image.open(io.BytesIO(img_bytes)).convert("RGB").resize((64, 64))
+    q = im.quantize(colors=8, method=Image.Quantize.MEDIANCUT)
+    pal = q.getpalette()[:24]
+    counts = sorted(q.getcolors(), reverse=True)
+    out = []
+    for cnt, i in counts:
+        r, g, b = pal[i * 3:i * 3 + 3]
+        mx, mn = max(r, g, b), min(r, g, b)
+        if mx < 40 or (mx - mn) < 25:  # skip near-black and grey tones
+            continue
+        out.append("#%02x%02x%02x" % (r, g, b))
+        if len(out) >= k:
+            break
+    if not out and counts:  # monochrome cover: keep the dominant tone
+        r, g, b = pal[counts[0][1] * 3:counts[0][1] * 3 + 3]
+        out.append("#%02x%02x%02x" % (r, g, b))
+    return out
+
+
+class MediaSensor:
+    """Now playing info (Windows System Media Transport Controls) including album-cover colours."""
+
+    def __init__(self):
+        self.available = False
+        self.title = ""
+        self.artist = ""
+        self.status = "none"
+        self.colors = []
+        self._cover_key = None
+        threading.Thread(target=self._loop, daemon=True, name="media-sensor").start()
+
+    def state(self):
+        return {"available": self.available, "title": self.title, "artist": self.artist,
+                "status": self.status, "colors": list(self.colors)}
+
+    def _loop(self):
+        time.sleep(1.2)
+        try:
+            import asyncio
+            from winrt.windows.media.control import \
+                GlobalSystemMediaTransportControlsSessionManager as Manager
+        except Exception as e:
+            log.info("media sensor unavailable: %s", e)
+            return
+        loop = asyncio.new_event_loop()
+        try:
+            mgr = loop.run_until_complete(Manager.request_async())
+            self.available = True
+        except Exception as e:
+            log.info("SMTC unavailable: %s", e)
+            return
+        while True:
+            try:
+                loop.run_until_complete(self._poll(mgr))
+            except Exception as e:
+                log.debug("media poll failed: %s", e)
+                self.title, self.artist, self.status = "", "", "none"
+            time.sleep(1.5)
+
+    async def _poll(self, mgr):
+        sess = mgr.get_current_session()
+        if sess is None:
+            self.title, self.artist, self.status, self.colors = "", "", "none", []
+            color_mod.MEDIA_COLORS[:] = []
+            self._cover_key = None
+            return
+        props = await sess.try_get_media_properties_async()
+        info = sess.get_playback_info()
+        st = {0: "closed", 1: "opened", 2: "changing", 3: "stopped", 4: "playing", 5: "paused"}
+        self.status = st.get(int(info.playback_status), "unknown")
+        self.title, self.artist = props.title or "", props.artist or ""
+        key = (self.title, self.artist)
+        if key != self._cover_key:
+            self._cover_key = key
+            cols = []
+            try:
+                if props.thumbnail is not None:
+                    from winrt.windows.storage.streams import Buffer, InputStreamOptions
+                    stream = await props.thumbnail.open_read_async()
+                    size = int(stream.size)
+                    buf = Buffer(size)
+                    await stream.read_async(buf, size, InputStreamOptions.READ_AHEAD)
+                    cols = cover_colors(bytes(buf))
+            except Exception as e:
+                log.debug("cover read failed: %s", e)
+            self.colors = cols
+            color_mod.MEDIA_COLORS[:] = cols

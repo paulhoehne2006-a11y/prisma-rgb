@@ -8,14 +8,18 @@ from pathlib import Path
 
 from .effects import EFFECTS, defaults
 
-DATA_DIR = Path(os.environ.get("PRISMA_HOME", Path.home() / ".prisma"))
+_INIT_PRISMA_HOME = os.environ.get("PRISMA_HOME")
+DATA_DIR = Path(_INIT_PRISMA_HOME) if _INIT_PRISMA_HOME else (Path.home() / ".prisma")
+
+VALID_BLENDS = ("normal", "add", "screen", "multiply", "alpha")
+TARGET_SPECIFICITY = {"zone": 5, "device": 4, "fans": 3, "devtype": 2, "all": 1}
 
 DEFAULT_SETTINGS = {
     "power": True,
     "master": 100,
     "fps": 60,
     "smoothing": 25,
-    "auto_update": True,
+    "auto_update": False,
     "transition_ms": 700,
     "gamma": 1.0,
     "saturation": 100,
@@ -29,6 +33,32 @@ DEFAULT_SETTINGS = {
     "tray": True,
     "start_minimized": False,
     "audio_gain": 100,
+    "audio_device": None,
+    "ambilight": {
+        "enabled": False,
+        "monitor": 0,
+        "mode": "edge",
+        "black_bars": False,
+        "smoothing": 0.35,
+        "fps": 60,
+    },
+    "automation": {
+        "enabled": False,
+        "idle_minutes": 10,
+        "idle_action": "none",
+        "idle_dim": 20,
+        "idle_scene": None,
+        "lock_action": "none",
+        "lock_scene": None,
+        "app_rules": [],
+        "hotkeys": [],
+    },
+    "backends": {
+        "wled": [],
+        "hue": [],
+        "yeelight": [],
+        "govee": [],
+    },
 }
 
 
@@ -36,14 +66,107 @@ def new_id():
     return uuid.uuid4().hex[:10]
 
 
+def _rects_overlap(a, b):
+    try:
+        ax, ay, aw, ah = float(a["x"]), float(a["y"]), float(a["w"]), float(a["h"])
+        bx, by, bw, bh = float(b["x"]), float(b["y"]), float(b["w"]), float(b["h"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    eps = 1e-6
+    return ax < bx + bw - eps and ax + aw > bx + eps and ay < by + bh - eps and ay + ah > by + eps
+
+
+_TYPE_CANVAS = {
+    "motherboard": (0.04, 0.06, 0.36, 0.44),
+    "cooler": (0.04, 0.06, 0.36, 0.44),
+    "case": (0.04, 0.06, 0.36, 0.44),
+    "dram": (0.43, 0.06, 0.22, 0.44),
+    "gpu": (0.68, 0.06, 0.28, 0.44),
+    "ledstrip": (0.68, 0.06, 0.28, 0.44),
+    "keyboard": (0.14, 0.56, 0.54, 0.34),
+    "mouse": (0.72, 0.56, 0.13, 0.30),
+    "accessory": (0.88, 0.58, 0.09, 0.22),
+}
+
+
+def _assign_canvas(dtype, existing):
+    cands = []
+    if dtype in _TYPE_CANVAS:
+        cands.append(_TYPE_CANVAS[dtype])
+    # 3x3 + 4x3 fallback grid cells in [0, 1]
+    for row in range(4):
+        for col in range(3):
+            cands.append((round(0.04 + col * 0.32, 4), round(0.05 + row * 0.23, 4), 0.28, 0.20))
+    for rx, ry, rw, rh in cands:
+        rect = {"x": rx, "y": ry, "w": rw, "h": rh, "rotation": 0.0}
+        if not any(_rects_overlap(rect, ex) for ex in existing):
+            return rect
+    idx = len(existing)
+    return {
+        "x": round(0.04 + (idx % 4) * 0.23, 4),
+        "y": round(0.05 + ((idx // 4) % 4) * 0.23, 4),
+        "w": 0.20,
+        "h": 0.20,
+        "rotation": 0.0,
+    }
+
+
+def _merge_settings(loaded):
+    out = copy.deepcopy(DEFAULT_SETTINGS)
+    if not isinstance(loaded, dict):
+        return out
+    for k, v in loaded.items():
+        if k in ("ambilight", "automation", "backends") and isinstance(v, dict):
+            base = out[k]
+            for sk, sv in v.items():
+                base[sk] = copy.deepcopy(sv)
+        else:
+            out[k] = copy.deepcopy(v)
+    from . import ambilight as _amb, automation as _auto
+    out["ambilight"] = _amb.sanitize(out.get("ambilight"))
+    out["automation"] = _auto.sanitize(out.get("automation"))
+    if not isinstance(out.get("backends"), dict):
+        out["backends"] = copy.deepcopy(DEFAULT_SETTINGS["backends"])
+    for k in ("wled", "hue", "yeelight", "govee"):
+        if not isinstance(out["backends"].get(k), list):
+            out["backends"][k] = []
+        out["backends"][k] = [b for b in out["backends"][k] if isinstance(b, dict) and b.get("id")]
+    if out.get("audio_device") is not None and not isinstance(out.get("audio_device"), str):
+        out["audio_device"] = None
+    try:
+        out["audio_gain"] = max(0, min(300, int(float(out.get("audio_gain", 100)))))
+    except (TypeError, ValueError):
+        out["audio_gain"] = 100
+    try:
+        out["master"] = max(0, min(100, int(float(out.get("master", 100)))))
+    except (TypeError, ValueError):
+        out["master"] = 100
+    return out
+
+
 # ------------------------------------------------------------------ preset scenes
-def L(effect, target="all", span="zone", **params):
+def L(effect, target="all", span="zone", blend="normal", opacity=1.0, **params):
     p = defaults(effect)
     p.update(params)
     tgt = {"type": target} if isinstance(target, str) and ":" not in target else None
     if isinstance(target, str) and target.startswith("type:"):
         tgt = {"type": "devtype", "dtype": target[5:]}
-    return {"id": new_id(), "target": tgt, "effect": effect, "params": p, "span": span, "enabled": True}
+    bl = blend if blend in VALID_BLENDS else "normal"
+    try:
+        op = max(0.0, min(1.0, float(opacity)))
+    except (TypeError, ValueError):
+        op = 1.0
+    return {
+        "id": new_id(),
+        "target": tgt,
+        "effect": effect,
+        "params": p,
+        "span": span,
+        "enabled": True,
+        "blend": bl,
+        "opacity": op,
+        "paint": {},
+    }
 
 
 def S(sid, name, category, desc, layers):
@@ -93,8 +216,8 @@ def _preset_scenes():
             L("rotor", "fans", palette="rainbow", blades=4, duty=60, soft=50, speed=45),
         ]),
         S("cascade", "Lüfter-Kaskade", "Klassisch", "Jeder Lüfter in eigener Farbe, die weiterwandert.", [
-            L("fanwheel", "fans", palette="rainbow", speed=30),
             L("wave", "all", "group", palette="rainbow", speed=25),
+            L("fanwheel", "fans", palette="rainbow", speed=30),
         ]),
         S("aurora", "Nordlicht", "Natur", "Grüne und violette Lichtvorhänge.", [
             L("aurora", "all", "group", palette="aurora", curtain=60, speed=30),
@@ -140,8 +263,8 @@ def _preset_scenes():
         ]),
         S("royal", "Royal", "Chill", "Violett und Gold mit pulsierenden Lüftern.", [
             L("gradient", "all", "group", palette="royal"),
-            L("halo", "fans", palette="royal", speed=30),
             L("wave", "type:dram", "group", palette="gold", speed=25),
+            L("halo", "fans", palette="royal", speed=30),
         ]),
         S("candles", "Kerzenabend", "Gemütlich", "Warmes, flackerndes Kerzenlicht.", [
             L("candle", "all", color="#ff8a1c", flicker=45),
@@ -166,8 +289,8 @@ def _preset_scenes():
             L("matrix", "all", "group", color="#20ff50", density=45),
         ]),
         S("helix", "Doppel-Helix", "Stimmung", "Zwei Lichtschweife kreisen umeinander.", [
-            L("spiral", "fans", color_a="#ff2bd6", color_b="#2bd9ff", tail=45, flow="fan", speed=45),
             L("wave", "all", "group", palette=["#ff2bd6", "#2bd9ff"], speed=30),
+            L("spiral", "fans", color_a="#ff2bd6", color_b="#2bd9ff", tail=45, flow="fan", speed=45),
         ]),
         S("party", "Party", "Musik", "Blitzt im Takt der Musik in allen Farben.", [
             L("music_pulse", "all", palette="rainbow", gain=60),
@@ -197,8 +320,8 @@ def _preset_scenes():
         ]),
         S("cpu", "CPU-Monitor", "System", "Lüfter zeigen die CPU-Last, RAM die Speicherauslastung.", [
             L("cpu", "all", palette="heat", style="color", metric="cpu"),
-            L("cpu", "fans", palette="heat", style="fill", metric="cpu"),
             L("cpu", "type:dram", palette="heat", style="fill", metric="ram"),
+            L("cpu", "fans", palette="heat", style="fill", metric="cpu"),
         ]),
         S("off", "Alles aus", "System", "Alle LEDs dunkel.", [
             L("static", "all", color="#000000"),
@@ -207,37 +330,127 @@ def _preset_scenes():
 
 
 class Store:
-    def __init__(self):
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        self.path = DATA_DIR / "state.json"
+    def __init__(self, data_dir=None):
+        if data_dir is not None:
+            base = Path(data_dir)
+        else:
+            env_home = os.environ.get("PRISMA_HOME")
+            if env_home and env_home != _INIT_PRISMA_HOME:
+                base = Path(env_home)
+            else:
+                base = DATA_DIR
+        base.mkdir(parents=True, exist_ok=True)
+        self.path = base / "state.json"
         self.lock = threading.RLock()
         self._timer = None
         data = {}
         if self.path.exists():
             try:
-                data = json.loads(self.path.read_text("utf-8"))
+                loaded = json.loads(self.path.read_text("utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
             except Exception:
                 data = {}
-        self.settings = {**DEFAULT_SETTINGS, **data.get("settings", {})}
-        self.devices = data.get("devices", {})
-        self.scenes = data.get("scenes") or preset_scenes()
-        self.schedule = data.get("schedule", [])
-        self.favorites = data.get("favorites", ["neon", "aurora", "campfire", "party", "focus", "night"])
+        try:
+            loaded_schema = int(data.get("schema_version", 1)) if data else 2
+        except (TypeError, ValueError):
+            loaded_schema = 1
+        self.settings = _merge_settings(data.get("settings"))
+        self.devices = copy.deepcopy(data.get("devices")) if isinstance(data.get("devices"), dict) else {}
+        self.scenes = copy.deepcopy(data.get("scenes")) if isinstance(data.get("scenes"), list) and data.get("scenes") else preset_scenes()
+        self.schedule = copy.deepcopy(data.get("schedule")) if isinstance(data.get("schedule"), list) else []
+        self.favorites = copy.deepcopy(data.get("favorites")) if isinstance(data.get("favorites"), list) else [
+            "neon", "aurora", "campfire", "party", "focus", "night"
+        ]
+        if loaded_schema < 2:
+            self._migrate_v1_to_v2()
         self._sanitize()
         self.save(now=True)
 
+    def _migrate_v1_to_v2(self):
+        for sc in self.scenes:
+            layers = sc.get("layers")
+            if isinstance(layers, list):
+                layers.sort(
+                    key=lambda ly: TARGET_SPECIFICITY.get(
+                        (ly.get("target") or {}).get("type", "all") if isinstance(ly.get("target"), dict) else "all",
+                        1,
+                    )
+                )
+
     def _sanitize(self):
+        self.settings = _merge_settings(self.settings)
         for sc in self.scenes:
             if sc.get("builtin") and sc.get("id") in CATEGORY_OF:
                 sc["category"] = CATEGORY_OF[sc["id"]]
-            for ly in sc.get("layers", []):
+            seen_ids = set()
+            layers = sc.get("layers")
+            if not isinstance(layers, list):
+                sc["layers"] = []
+                continue
+            for ly in layers:
                 if ly.get("effect") not in EFFECTS:
                     ly["effect"] = "static"
-                ly["params"] = {**defaults(ly["effect"]), **ly.get("params", {})}
+                raw_params = ly.get("params") if isinstance(ly.get("params"), dict) else {}
+                ly["params"] = {**defaults(ly["effect"]), **raw_params}
                 ly.setdefault("span", "zone")
                 ly.setdefault("enabled", True)
-                ly.setdefault("id", new_id())
-                ly.setdefault("target", {"type": "all"})
+                lid = ly.get("id")
+                if not lid or lid in seen_ids:
+                    lid = new_id()
+                    ly["id"] = lid
+                seen_ids.add(lid)
+                if not isinstance(ly.get("target"), dict):
+                    ly["target"] = {"type": "all"}
+                if ly.get("blend") not in VALID_BLENDS:
+                    ly["blend"] = "normal"
+                try:
+                    op = float(ly.get("opacity", 1.0))
+                    if op != op:  # NaN
+                        op = 1.0
+                except (TypeError, ValueError):
+                    op = 1.0
+                ly["opacity"] = max(0.0, min(1.0, op))
+                if not isinstance(ly.get("paint"), dict):
+                    ly["paint"] = {}
+        if not isinstance(self.devices, dict):
+            self.devices = {}
+        existing_canvases = [
+            c["canvas"] for c in self.devices.values()
+            if isinstance(c, dict) and isinstance(c.get("canvas"), dict)
+            and all(k in c["canvas"] for k in ("x", "y", "w", "h"))
+        ]
+        for dev_key, cfg in list(self.devices.items()):
+            if not isinstance(cfg, dict):
+                cfg = {}
+                self.devices[dev_key] = cfg
+            cfg.setdefault("enabled", True)
+            cfg.setdefault("brightness", 100)
+            cfg.setdefault("control", "prisma")
+            cfg.setdefault("alias", "")
+            cfg.setdefault("backend", "openrgb")
+            if not isinstance(cfg.get("zones"), dict):
+                cfg["zones"] = {}
+            c = cfg.get("canvas")
+            if not isinstance(c, dict) or not all(k in c for k in ("x", "y", "w", "h")):
+                base = _assign_canvas(None, existing_canvases)
+                if isinstance(c, dict):
+                    for k in ("x", "y", "w", "h", "rotation"):
+                        if k in c:
+                            try:
+                                base[k] = float(c[k])
+                            except (TypeError, ValueError):
+                                pass
+                cfg["canvas"] = base
+                existing_canvases.append(base)
+            else:
+                c.setdefault("rotation", 0.0)
+        if not isinstance(self.schedule, list):
+            self.schedule = []
+        for e in self.schedule:
+            if isinstance(e, dict):
+                e.setdefault("trigger_type", "time")
+                e.setdefault("enabled", True)
 
     def save(self, now=False):
         with self.lock:
@@ -252,8 +465,14 @@ class Store:
 
     def _write(self):
         with self.lock:
-            data = {"settings": self.settings, "devices": self.devices, "scenes": self.scenes,
-                    "schedule": self.schedule, "favorites": self.favorites}
+            data = {
+                "schema_version": 2,
+                "settings": self.settings,
+                "devices": self.devices,
+                "scenes": self.scenes,
+                "schedule": self.schedule,
+                "favorites": self.favorites,
+            }
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
             os.replace(tmp, self.path)
@@ -298,8 +517,38 @@ class Store:
     def device_cfg(self, dev):
         from .devices import guess_layout
         with self.lock:
-            cfg = self.devices.setdefault(dev.key, {"enabled": True, "brightness": 100, "control": "prisma",
-                                                    "alias": "", "zones": {}})
+            cfg = self.devices.setdefault(dev.key, {
+                "enabled": True,
+                "brightness": 100,
+                "control": "prisma",
+                "alias": "",
+                "backend": getattr(dev, "backend", "openrgb"),
+                "zones": {},
+            })
+            cfg.setdefault("enabled", True)
+            cfg.setdefault("brightness", 100)
+            cfg.setdefault("control", "prisma")
+            cfg.setdefault("alias", "")
+            cfg.setdefault("backend", getattr(dev, "backend", "openrgb"))
+            cfg.setdefault("zones", {})
+            existing = [
+                c["canvas"] for k, c in self.devices.items()
+                if k != dev.key and isinstance(c, dict) and isinstance(c.get("canvas"), dict)
+                and all(m in c["canvas"] for m in ("x", "y", "w", "h"))
+            ]
+            c = cfg.get("canvas")
+            if not isinstance(c, dict) or not all(k in c for k in ("x", "y", "w", "h")):
+                base = _assign_canvas(getattr(dev, "type", None), existing)
+                if isinstance(c, dict):
+                    for k in ("x", "y", "w", "h", "rotation"):
+                        if k in c:
+                            try:
+                                base[k] = float(c[k])
+                            except (TypeError, ValueError):
+                                pass
+                cfg["canvas"] = base
+            else:
+                c.setdefault("rotation", 0.0)
             for z in dev.zones:
                 zc = cfg["zones"].setdefault(str(z.index), {**guess_layout(dev, z), "reverse": False, "offset": 0,
                                                             "enabled": True})

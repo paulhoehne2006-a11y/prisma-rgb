@@ -95,6 +95,7 @@ function visualFor(dev, compact) {
     let kind = zc.layout || 'strip', w, h;
     if (dev.type === 'dram') { kind = 'stick'; w = 30 * size; h = 150 * size; }
     else if (kind === 'fans') { const f = Math.max(1, Math.min(zc.fans || 1, z.leds)); const s = 104 * size; w = f * s + (f - 1) * 10; h = s; }
+    else if (z.kind === 'matrix' && z.rows > 0 && z.cols > 0) { kind = 'matrix'; const cell = clamp(Math.floor(300 / z.cols), 9, 22) * size; w = z.cols * cell; h = z.rows * cell; }
     else if (kind === 'single' || z.leds === 1) { kind = 'single'; w = 46 * size; h = 46 * size; }
     else { w = clamp(z.leds * 13, 80, 460) * size; h = 26 * size; }
     return `<div class="z"><canvas data-viz="${kind}" data-dev="${esc(dev.key)}" data-zone="${z.index}" data-w="${Math.round(w)}" data-h="${Math.round(h)}"></canvas><small>${esc(z.name)}</small></div>`;
@@ -108,13 +109,16 @@ function rigHtml(compact = false, filterKey = null) {
 function setupCanvases(root = document) {
   const dpr = window.devicePixelRatio || 1;
   for (const c of $$('canvas[data-viz]', root)) {
-    if (c._ready) continue;
+    if (c._ready || c.dataset.viz === 'spatial') continue;
     const w = +c.dataset.w, h = +c.dataset.h;
     c.width = w * dpr; c.height = h * dpr; c.style.width = w + 'px'; c.style.height = h + 'px';
     c._ctx = c.getContext('2d'); c._ctx.scale(dpr, dpr); c._w = w; c._h = h; c._ready = true;
   }
 }
 function drawAll() {
+  for (const c of $$('canvas[data-viz="spatial"]')) drawSpatial(c);
+  for (const c of $$('canvas[data-paint-dev]')) drawPaint(c);
+  drawAudioViz();
   for (const c of $$('canvas[data-viz]')) {
     if (!c._ready) continue;
     const dev = device(c.dataset.dev); if (!dev) continue;
@@ -128,7 +132,8 @@ function drawAll() {
       const off = zoneOffset(dev, zi), cols = [];
       for (let i = 0; i < z.leds; i++) cols.push(rgbAt(bytes, off + i));
       const zc = dev.cfg.zones[zi] || {};
-      if (kind === 'fans') drawFans(ctx, c._w, c._h, cols, Math.max(1, Math.min(zc.fans || 1, z.leds)));
+      if (kind === 'matrix') drawMatrix(ctx, c._w, c._h, z, cols);
+      else if (kind === 'fans') drawFans(ctx, c._w, c._h, cols, Math.max(1, Math.min(zc.fans || 1, z.leds)));
       else if (kind === 'stick') drawStick(ctx, c._w, c._h, cols);
       else if (kind === 'single') drawSingle(ctx, c._w, c._h, cols[0]);
       else drawStrip(ctx, c._w, c._h, cols);
@@ -178,6 +183,17 @@ function drawFans(ctx, W, H, cols, fans) {
     ctx.strokeStyle = 'rgba(255,255,255,.08)'; ctx.stroke();
     ctx.beginPath(); ctx.arc(cx, cy, R * .07, 0, 7); ctx.fillStyle = css(a); ctx.fill();
   }
+}
+function drawMatrix(ctx, W, H, z, cols) {
+  const cw = W / z.cols, ch = H / z.rows;
+  rr(ctx, 0, 0, W, H, 6); ctx.fillStyle = '#0a0a11'; ctx.fill();
+  z.matrix_map.forEach((row, r) => row.forEach((idx, c) => {
+    if (idx === null || idx === undefined) return;
+    const col = cols[idx] || [0, 0, 0];
+    ctx.fillStyle = css(col); ctx.shadowColor = css(col); ctx.shadowBlur = lum(col) > .03 ? 6 : 0;
+    rr(ctx, c * cw + 1.5, r * ch + 1.5, cw - 3, ch - 3, Math.min(3, cw / 4)); ctx.fill();
+  }));
+  ctx.shadowBlur = 0;
 }
 function drawStrip(ctx, W, H, cols) {
   const n = cols.length, gap = n > 40 ? 1 : 3, w = (W - 8 - gap * (n - 1)) / n;
@@ -236,23 +252,56 @@ function drawPuck(ctx, W, H, dev, bytes) {
 }
 
 /* ------------------------------------------------------------ frame loop */
-let lastAmb = 0, polling = false;
-async function poll() {
-  if (polling) return; polling = true;
-  try {
-    const f = await api('frame');
-    FRAME = f;
-    for (const [k, hex] of Object.entries(f.devices)) {
-      if (!hex) { BYTES[k] = null; continue; }
-      let a = BYTES[k]; if (!a || a.length !== hex.length / 2) a = BYTES[k] = new Uint8Array(hex.length / 2);
-      for (let i = 0; i < a.length; i++) a[i] = parseInt(hex.substr(i * 2, 2), 16);
-    }
-    if (S && f.dv !== S.backend.version) { await refresh(); if (UI.page !== 'settings' && UI.page !== 'schedule') renderPage(); }
-    updateChrome();
-  } catch (e) { /* backend restarting */ }
-  polling = false;
-  setTimeout(poll, document.hidden ? 500 : 20);
+let lastAmb = 0, polling = false, refreshing = false;
+async function handleFrame(f) {
+  FRAME = f;
+  for (const [k, hex] of Object.entries(f.devices || {})) {
+    if (!hex) { BYTES[k] = null; continue; }
+    let a = BYTES[k]; if (!a || a.length !== hex.length / 2) a = BYTES[k] = new Uint8Array(hex.length / 2);
+    for (let i = 0; i < a.length; i++) a[i] = parseInt(hex.substr(i * 2, 2), 16);
+  }
+  if (S && f.dv !== S.backend.version && !refreshing) {
+    refreshing = true;
+    try { await refresh(); if (!['settings', 'schedule'].includes(UI.page) && !UI.dragging) renderPage(); } finally { refreshing = false; }
+  }
+  updateChrome();
 }
+// fallback transport: HTTP polling (only while the WebSocket is unavailable)
+async function poll() {
+  if (polling || WS.open) return; polling = true;
+  try { await handleFrame(await api('frame')); } catch (e) { /* backend restarting */ }
+  polling = false;
+  if (!WS.open) setTimeout(poll, document.hidden ? 500 : 33);
+}
+/* ------------------------------------------------------------ WebSocket live stream */
+const WS = { open: false, sock: null, retry: 0 };
+function setWsStatus(state) {
+  const el = $('#wsStatus'); if (!el) return;
+  el.dataset.state = state;
+  el.classList.toggle('ok', state === 'live');
+  $('.txt', el).textContent = state === 'live' ? 'Live' : state === 'poll' ? 'HTTP' : state === 'offline' ? 'Getrennt' : 'Verbinde …';
+  el.title = state === 'live' ? 'Live-Verbindung (WebSocket)' : state === 'poll' ? 'WebSocket nicht verfügbar – Abfrage per HTTP'
+    : state === 'offline' ? 'Prisma-Dienst nicht erreichbar – klicken zum Neu laden' : 'Verbindung wird aufgebaut';
+}
+document.addEventListener('click', e => { if (e.target.closest('#wsStatus') && WS.sock === null && $('#wsStatus').dataset.state === 'offline') location.reload(); });
+function connectWs() {
+  if (!S || !S.ws_port) { setWsStatus('poll'); poll(); return; }
+  let sock;
+  try { sock = new WebSocket(`ws://127.0.0.1:${S.ws_port}/?token=${encodeURIComponent(TOKEN)}`); } catch (e) { setWsStatus('poll'); poll(); return; }
+  WS.sock = sock; window.__prismaWs = sock;
+  sock.onopen = () => { WS.open = true; WS.retry = 0; setWsStatus('live'); };
+  sock.onmessage = ev => { try { handleFrame(JSON.parse(ev.data)); } catch (e) { /* ignore malformed frame */ } };
+  sock.onclose = ev => {
+    const was = WS.open; WS.open = false; WS.sock = null;
+    if (was && ev.wasClean) { setWsStatus('connecting'); setTimeout(connectWs, 150); return; }  // orderly close: reconnect
+    // abnormal close: the Prisma process ended (quit, update restart). Its port + token are gone for good,
+    // so retrying would only spam failed requests – wait for the user to reconnect/reload instead.
+    setWsStatus('offline');
+  };
+  sock.onerror = () => { /* onclose handles reconnect */ };
+}
+// keep loopback audio capture running while the visualizer is on screen
+setInterval(() => { if (WS.open && $('[data-testid="audio-visualizer"]')) try { WS.sock.send('viz'); } catch (e) { } }, 2000);
 // displayed colours glide towards the latest frame every animation frame -> fluid preview at screen refresh rate
 const DISP = {};
 let lastRaf = 0;
@@ -292,20 +341,29 @@ function updateChrome() {
   st.classList.toggle('ok', !FRAME.demo);
   $('.txt', st).textContent = FRAME.demo ? 'Demo-Modus' : FRAME.status.replace('Verbunden mit OpenRGB · ', 'OpenRGB · ');
   st.title = FRAME.status;
-  document.body.classList.toggle('off', !FRAME.power);
-  const pw = $('#pw'); if (pw) pw.classList.toggle('on', !!FRAME.power);
-  const m = $('#perfInfo'); if (m) m.textContent = `${FRAME.fps} FPS · ${FRAME.ms} ms pro Bild · CPU ${Math.round(FRAME.cpu * 100)} %`;
-  if (FRAME.scene !== S.settings.active_scene) { S.settings.active_scene = FRAME.scene; if (UI.page === 'scenes') renderPage(); }
+  // the stream is the source of truth – except right after a local click (avoid flicker from in-flight frames)
+  if (Date.now() - (UI.powerT || 0) > 600 && S.settings.power !== FRAME.power) { S.settings.power = !!FRAME.power; renderMaster(); }
+  const power = S.settings.power;
+  document.body.classList.toggle('off', !power);
+  const pw = $('#pw'); if (pw) pw.classList.toggle('on', !!power);
+  const m = $('#perfInfo'); if (m) m.textContent = `${Math.round(FRAME.fps)} FPS · ${FRAME.ms} ms pro Bild · CPU ${Math.round(FRAME.cpu * 100)} %`;
+  const fl = $('#fpsLbl'); if (fl) fl.textContent = `${Math.round(FRAME.fps)} FPS · ${FRAME.ms} ms`;
+  const tel = $('#telemetry'); if (tel) tel.innerHTML = telemetryHtml();
+  if (FRAME.ambilight && S.settings.ambilight && Date.now() - (UI.ambT || 0) > 800 && FRAME.ambilight.enabled !== S.settings.ambilight.enabled) {
+    S.settings.ambilight.enabled = FRAME.ambilight.enabled;
+    for (const t of $$('[data-testid="ambilight-toggle"]')) t.checked = FRAME.ambilight.enabled;
+  }
+  if (FRAME.scene !== S.settings.active_scene && !UI.dragging && Date.now() - (UI.sceneT || 0) > 900) { S.settings.active_scene = FRAME.scene; if (UI.page === 'scenes' || UI.page === 'studio') { if (UI.page === 'studio') UI.editId = FRAME.scene; renderPage(); } }
 }
 
 /* ===================================================================
    SHELL
    =================================================================== */
-const PAGES = [['scenes', 'Szenen', 'scenes'], ['studio', 'Studio', 'studio'], ['devices', 'Geräte', 'devices'], ['schedule', 'Zeitplan', 'schedule'], ['settings', 'Einstellungen', 'settings']];
+const PAGES = [['scenes', 'Szenen', 'scenes'], ['studio', 'Studio', 'studio'], ['devices', 'Geräte', 'devices'], ['schedule', 'Automatik', 'schedule'], ['settings', 'Einstellungen', 'settings']];
 function renderNav() {
   $('#nav').innerHTML = PAGES.map(([id, label, ic]) => {
     const count = id === 'scenes' ? S.scenes.length : id === 'devices' ? S.devices.length : id === 'schedule' ? (S.schedule.length || '') : '';
-    return `<button data-go="${id}" class="${UI.page === id ? 'on' : ''}">${icon(ic)}<span>${label}</span>${count !== '' ? `<span class="count">${count}</span>` : ''}</button>`;
+    return `<button data-go="${id}" data-testid="nav-${id}" class="${UI.page === id ? 'on' : ''}">${icon(ic)}<span>${label}</span>${count !== '' ? `<span class="count">${count}</span>` : ''}</button>`;
   }).join('');
 }
 function renderQuick() {
@@ -403,30 +461,46 @@ function editScene() {
 function pageStudio() {
   const sc = editScene();
   if (!sc) return `<div class="empty">Keine Szene vorhanden.</div>`;
-  if (S.settings.active_scene !== sc.id) { api('set_scene', sc.id); S.settings.active_scene = sc.id; }
+  if (S.settings.active_scene !== sc.id) { api('set_scene', sc.id); S.settings.active_scene = sc.id; UI.sceneT = Date.now(); }
+  trackScene(sc);
   let ly = sc.layers.find(l => l.id === UI.layerId) || sc.layers[0];
   UI.layerId = ly ? ly.id : null;
+  const h = hist(sc.id);
   return `
   <div class="page-head"><div><h1>Studio</h1><p>Baue deine eigene Szene aus Ebenen – alles wirkt sofort live.</p></div><div class="grow"></div>
-    <select id="scenePick" style="min-width:220px">${S.scenes.map(s => `<option value="${s.id}" ${s.id === sc.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>
+    <div class="row hist">
+      <button class="btn icon ${h.undo.length ? '' : 'idle'}" data-testid="undo-btn" data-act="undo" title="Rückgängig (Strg+Z)">${icon('undo')}</button>
+      <button class="btn icon ${h.redo.length ? '' : 'idle'}" data-testid="redo-btn" data-act="redo" title="Wiederholen (Strg+Y)">${icon('redo')}</button></div>
+    <select id="scenePick" style="min-width:200px">${S.scenes.map(s => `<option value="${s.id}" ${s.id === sc.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>
+    <button class="btn primary" data-act="new-scene">${icon('plus')} Neue Szene</button>
   </div>
   <div class="studio">
     <div class="col">
       <div class="card panel scene-title">
         <input type="text" id="scName" value="${esc(sc.name)}" maxlength="40">
         <textarea id="scDesc" rows="2" placeholder="Beschreibung …">${esc(sc.desc || '')}</textarea>
-        <div class="row" style="margin-top:8px"><span class="dim" style="font-size:12px">Kategorie</span><input type="text" id="scCat" value="${esc(sc.category || 'Eigene')}" style="flex:1;padding:5px 9px"></div>
+        <div class="row" style="margin-top:8px"><span class="dim" style="font-size:12px">Kategorie</span><input type="text" id="scCat" list="catList" value="${esc(sc.category || 'Eigene')}" style="flex:1;padding:5px 9px">
+          <datalist id="catList">${[...new Set(S.scenes.map(s => s.category || 'Eigene'))].map(c => `<option value="${esc(c)}">`).join('')}</datalist></div>
       </div>
       <div class="card panel">
-        <h4><span class="row" style="gap:8px">Ebenen <span class="info-dot" title="Speziellere Ziele gewinnen: Zone › Gerät › Lüfter › Gerätetyp › Alle. Bei Gleichstand gewinnt die untere Ebene.">i</span></span><button class="btn sm" data-act="add-layer">${icon('plus')} Ebene</button></h4>
-        <div class="layer-list">${sc.layers.map(l => layerItem(l)).join('') || '<div class="dim">Noch keine Ebene.</div>'}</div>
+        <h4><span class="row" style="gap:8px">Ebenen <span class="info-dot" title="Ebenen werden von oben nach unten übereinander gemischt (Mischmodus + Deckkraft). Ziehen zum Umsortieren.">i</span></span><button class="btn sm" data-act="add-layer">${icon('plus')} Ebene</button></h4>
+        <div class="layer-list" data-testid="layer-list">${sc.layers.map(l => layerItem(l)).join('') || '<div class="dim">Noch keine Ebene.</div>'}</div>
+        <span class="hint">Ziehen zum Umsortieren – untere Ebenen liegen oben.</span>
       </div>
       <div class="card panel"><div class="row wrap">
         <button class="btn sm" data-dup="${sc.id}">${icon('copy')} Duplizieren</button>
         <button class="btn sm" data-act="export">${icon('download')} Exportieren</button>
         <button class="btn sm danger" data-act="del-scene">${icon('trash')} Löschen</button></div></div>
     </div>
-    <div class="col"><div class="card preview-stage"><div class="row between"><span class="live-badge"><i></i> Live</span><span class="dim" style="font-size:12px" id="fpsLbl"></span></div>${rigHtml(false)}</div></div>
+    <div class="col center">
+      <div class="card preview-stage">
+        <div class="row between"><span class="live-badge"><i></i> Live · 2D-Canvas</span><span class="dim mono" style="font-size:12px" id="fpsLbl" data-testid="fps-label">${FRAME ? Math.round(FRAME.fps) + ' FPS' : '0 FPS'}</span></div>
+        ${spatialHtml()}
+        <span class="hint">Geräte ziehen = verschieben · Ecke ziehen = Größe · Doppelklick = um 15° drehen. Effekte mit 2D-Bewegung und Ambilight nutzen diese Anordnung.</span>
+        ${rigHtml(true)}
+      </div>
+      ${liveToolsHtml()}
+    </div>
     <div class="col">${ly ? inspector(sc, ly) : '<div class="card panel dim">Füge eine Ebene hinzu.</div>'}</div>
   </div>`;
 }
@@ -434,13 +508,22 @@ function layerItem(l) {
   const ef = effect(l.effect) || { name: l.effect, icon: 'circle' };
   const [, lbl] = targetLabel(l.target);
   const cols = sceneColors({ layers: [l] });
-  return `<div class="layer ${l.id === UI.layerId ? 'on' : ''} ${l.enabled === false ? 'disabled' : ''}" data-layer="${l.id}">
+  const blend = BLENDS.find(b => b[0] === (l.blend || 'normal')) || BLENDS[0];
+  const op = Math.round((l.opacity ?? 1) * 100);
+  return `<div class="layer ${l.id === UI.layerId ? 'on' : ''} ${l.enabled === false ? 'disabled' : ''}" data-layer="${l.id}" data-testid="layer-item">
+    <span class="grip" title="Ziehen zum Umsortieren">⋮⋮</span>
     <div class="ic" style="--c:${cols[0]};background:${gradCss(cols.slice(0, 3), '135deg')}">${icon(ef.icon)}</div>
-    <div class="tx"><b>${esc(ef.name)}</b><span>${esc(lbl)}${l.span === 'group' ? ' · durchgehend' : ''}</span></div>
+    <div class="tx"><b>${esc(ef.name)}</b><span>${esc(lbl)}${l.span === 'group' ? ' · durchgehend' : ''} · ${esc(blend[1])}${op < 100 ? ` ${op} %` : ''}</span></div>
     <label class="switch" title="Ebene aktiv"><input type="checkbox" data-lyen="${l.id}" ${l.enabled !== false ? 'checked' : ''}><span></span></label></div>`;
 }
+const BLENDS = [['normal', 'Normal'], ['add', 'Addieren'], ['screen', 'Negativ multiplizieren'], ['multiply', 'Multiplizieren'], ['alpha', 'Alpha (Helligkeit)']];
 function inspector(sc, ly) {
-  const tabs = `<div class="tabs-inline"><button class="${UI.tab === 'effect' ? 'on' : ''}" data-tab="effect">Effekt</button><button class="${UI.tab === 'params' ? 'on' : ''}" data-tab="params">Einstellungen</button><button class="${UI.tab === 'target' ? 'on' : ''}" data-tab="target">Ziel</button></div>`;
+  const tab = (id, label) => `<button class="${UI.tab === id ? 'on' : ''}" data-tab="${id}" data-testid="tab-${id}">${label}</button>`;
+  const tabs = `<div class="tabs-inline">${tab('effect', 'Effekt')}${tab('params', 'Einstellungen')}${tab('target', 'Ziel')}${tab('paint', 'Malen')}</div>`;
+  const op = Math.round((ly.opacity ?? 1) * 100);
+  const head = `<div class="layer-mix">
+      <div class="field"><span class="lbl">Mischmodus</span><select data-testid="layer-blend-select" data-lyblend>${BLENDS.map(([v, l]) => `<option value="${v}" ${(ly.blend || 'normal') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+      <div class="field"><span class="lbl">Deckkraft</span><div class="range"><input type="range" min="0" max="100" step="1" value="${op}" data-testid="layer-opacity-slider" data-lyop style="--p:${op}%"><output>${op}%</output></div></div></div>`;
   let body = '';
   if (UI.tab === 'effect') {
     const cats = [...new Set(S.effects.map(e => e.category))];
@@ -453,10 +536,247 @@ function inspector(sc, ly) {
       <div class="params">${own.map(p => paramHtml(p, ly.params[p.key])).join('')}
         ${common.length ? `<div class="param-group">Bewegung & Helligkeit</div>${common.map(p => paramHtml(p, ly.params[p.key])).join('')}` : ''}</div>
       <div class="row" style="margin-top:18px"><button class="btn sm ghost" data-act="reset-params">${icon('refresh')} Standardwerte</button></div>`;
+  } else if (UI.tab === 'paint') {
+    body = paintHtml(sc, ly);
   } else {
     body = targetEditor(ly);
   }
-  return `<div class="card panel">${tabs}${body}</div>`;
+  return `<div class="card panel">${head}${tabs}${body}</div>`;
+}
+
+/* ------------------------------------------------------------ 2D spatial canvas */
+function spatialHtml() {
+  const boxes = S.devices.map(d => {
+    const c = d.cfg.canvas || { x: 0, y: 0, w: .2, h: .2, rotation: 0 };
+    return `<div class="sp-dev ${d.cfg.enabled === false ? 'off' : ''}" data-canvas-dev="${esc(d.key)}" title="${esc(devName(d))}"
+      style="left:${c.x * 100}%;top:${c.y * 100}%;width:${c.w * 100}%;height:${c.h * 100}%;transform:rotate(${c.rotation || 0}deg)">
+      <span>${esc(devName(d))}</span><i class="sp-rs" data-sp-resize></i></div>`;
+  }).join('');
+  return `<div class="spatial" data-testid="spatial-canvas"><canvas data-viz="spatial" class="sp-canvas"></canvas>${boxes}</div>`;
+}
+function drawSpatial(c) {
+  const box = c.parentElement.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1, W = Math.max(10, box.width), H = Math.max(10, box.height);
+  if (c._w !== W || c._h !== H) { c.width = W * dpr; c.height = H * dpr; c._w = W; c._h = H; c._ctx = c.getContext('2d'); c._ctx.setTransform(dpr, 0, 0, dpr, 0, 0); }
+  const ctx = c._ctx;
+  ctx.fillStyle = '#0b0b10'; ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = 'rgba(255,255,255,.045)'; ctx.lineWidth = 1;
+  for (let i = 1; i < 10; i++) { ctx.beginPath(); ctx.moveTo(i * W / 10, 0); ctx.lineTo(i * W / 10, H); ctx.stroke(); ctx.beginPath(); ctx.moveTo(0, i * H / 10); ctx.lineTo(W, i * H / 10); ctx.stroke(); }
+  for (const d of S.devices) {
+    const xy = d.xy || [], bytes = DISP[d.key] || BYTES[d.key];
+    if (!xy.length) continue;
+    const c0 = d.cfg.canvas || { w: .2, h: .2 };
+    const r = clamp(Math.sqrt((c0.w * W * c0.h * H) / Math.max(1, xy.length)) * .32, 2, 9);
+    for (let i = 0; i < xy.length; i++) {
+      const col = rgbAt(bytes, i), x = xy[i][0] * W, y = xy[i][1] * H;
+      ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fillStyle = css(col);
+      ctx.shadowColor = css(col); ctx.shadowBlur = lum(col) > .03 ? r * 3 : 0; ctx.fill();
+    }
+    ctx.shadowBlur = 0;
+  }
+}
+
+/* ------------------------------------------------------------ live tools: audio visualizer, ambilight, telemetry */
+function audioSelectHtml() {
+  const devs = S.audio_devices || [], cur = S.settings.audio_device;
+  const stale = cur && !devs.some(d => d.id === cur);
+  return `<select data-testid="audio-device-select" data-audiodev title="Audioquelle für Musik-Effekte">
+    <option value="" ${!cur ? 'selected' : ''}>Standard-Ausgabegerät</option>
+    ${devs.map(d => `<option value="${esc(d.id)}" ${cur === d.id ? 'selected' : ''}>${esc(d.name)}${d.is_default ? ' (Standard)' : ''}</option>`).join('')}
+    ${stale ? `<option value="${esc(cur)}" selected>${esc(cur)} (nicht verbunden)</option>` : ''}</select>`;
+}
+function ambToggleHtml() {
+  const a = S.settings.ambilight || {};
+  return `<label class="switch" title="Ambilight an/aus"><input type="checkbox" data-testid="ambilight-toggle" data-ambon ${a.enabled ? 'checked' : ''}><span></span></label>`;
+}
+function liveToolsHtml() {
+  const a = S.settings.ambilight || {};
+  return `<div class="card panel live-tools">
+    <div class="lt-row"><div class="lt-head"><b>${icon('music')} Audio</b>${audioSelectHtml()}</div>
+      <canvas class="audio-viz" data-testid="audio-visualizer" width="320" height="64"></canvas></div>
+    <div class="lt-row"><div class="lt-head"><b>${icon('monitor')} Ambilight</b>
+      <div class="seg sm">${[['edge', 'Rand'], ['full', 'Ganzes Bild']].map(([v, l]) => `<button data-ambmode="${v}" class="${a.mode === v ? 'on' : ''}">${l}</button>`).join('')}</div>${ambToggleHtml()}</div>
+      <span class="hint">${S.ambilight && S.ambilight.available === false ? 'Bildschirmaufnahme nicht verfügbar – Ambilight bleibt dunkel.' : 'Ebene mit Effekt „Ambilight“ hinzufügen – Farben folgen dem Bildschirm (Monitor & Glättung unter Einstellungen).'}</span></div>
+    <div class="telemetry" id="telemetry">${telemetryHtml()}</div></div>`;
+}
+function telemetryHtml() {
+  const f = FRAME || {}, m = f.media || S.media || {}, g = S.gpu || {};
+  const gpu = (g.available || f.gpu > 0) ? `GPU ${Math.round(+f.gpu || 0)} %${Number.isFinite(f.gpu_temp) ? ` · ${Math.round(f.gpu_temp)} °C` : ''}` : 'GPU-Sensor nicht verfügbar';
+  const song = m.title ? `${esc(m.title)}${m.artist ? ' – ' + esc(m.artist) : ''}` : 'Keine Wiedergabe';
+  const cols = (m.colors || []).map(c => `<i style="background:${esc(c)}"></i>`).join('');
+  return `<span>${icon('cpu')} ${gpu}</span><span class="np">${icon('disc')} ${song} <span class="np-cols">${cols}</span></span>${f.active_app ? `<span>${icon('target')} ${esc(f.active_app)}</span>` : ''}`;
+}
+function drawAudioViz() {
+  const c = $('[data-testid="audio-visualizer"]'); if (!c) return;
+  const box = c.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  const W = Math.max(10, box.width), H = Math.max(10, box.height);
+  if (c._w !== W || c._h !== H) { c.width = W * dpr; c.height = H * dpr; c._w = W; c._h = H; c._ctx = c.getContext('2d'); c._ctx.setTransform(dpr, 0, 0, dpr, 0, 0); }
+  const ctx = c._ctx, bands = (FRAME && FRAME.bands) || [];
+  UI.vizB = UI.vizB || new Array(16).fill(0);
+  ctx.fillStyle = '#0b0b10'; ctx.fillRect(0, 0, W, H);
+  const n = 16, gap = 3, bw = (W - gap * (n - 1)) / n;
+  if (FRAME && FRAME.beat) UI.vizBeat = 1;
+  UI.vizBeat = (UI.vizBeat || 0) * .9;
+  for (let i = 0; i < n; i++) {
+    const v = clamp(+bands[i] || 0, 0, 1);
+    UI.vizB[i] = Math.max(v, UI.vizB[i] * .9);
+    const h = Math.max(2, UI.vizB[i] * (H - 4));
+    const g = ctx.createLinearGradient(0, H, 0, H - h);
+    g.addColorStop(0, '#7c4dff'); g.addColorStop(1, `hsl(${190 + i * 8},100%,${55 + UI.vizBeat * 20}%)`);
+    ctx.fillStyle = g; ctx.fillRect(i * (bw + gap), H - h, bw, h);
+  }
+}
+
+/* ------------------------------------------------------------ per-LED paint */
+function paintDevice(ly) {
+  if (ly && ly.effect === 'paint' && ly.target && ly.target.key && device(ly.target.key)) return device(ly.target.key);
+  return device(UI.paintDev) || S.devices.find(d => d.zones.some(z => z.kind === 'matrix')) || S.devices.find(d => d.leds > 1) || S.devices[0];
+}
+function paintLayout(dev) {
+  // cells per zone: matrix zones use their real grid (holes stay empty), linear zones wrap at 24 per row
+  const rows = [];
+  let top = 0, cols = 1;
+  for (const z of dev.zones) {
+    if (z.leds <= 0) continue;
+    if (z.kind === 'matrix' && z.matrix_map) { rows.push({ z, top, map: z.matrix_map, cols: z.cols }); top += z.rows; cols = Math.max(cols, z.cols); }
+    else {
+      const per = Math.min(24, z.leds), nr = Math.ceil(z.leds / per), map = [];
+      for (let r = 0; r < nr; r++) map.push(Array.from({ length: per }, (_, c) => (r * per + c < z.leds ? r * per + c : null)));
+      rows.push({ z, top, map, cols: per }); top += nr; cols = Math.max(cols, per);
+    }
+  }
+  return { blocks: rows, rows: Math.max(1, top), cols };
+}
+function paintHtml(sc, ly) {
+  const dev = paintDevice(ly);
+  const isPaint = ly && ly.effect === 'paint';
+  if (!dev) return '<div class="dim">Keine Geräte.</div>';
+  const L = paintLayout(dev);
+  UI.paintColor = UI.paintColor || '#ff00aa';
+  return `<div class="paint">
+    <p class="muted" style="margin:0;font-size:12.5px">${isPaint ? 'Male einzelne LEDs dieser Mal-Ebene.' : 'Die gewählte Ebene ist keine Mal-Ebene – beim ersten Strich wird eine neue Mal-Ebene für das Gerät angelegt.'}</p>
+    <div class="row wrap">
+      <select data-paintdev ${isPaint && ly.target && ly.target.type === 'device' ? 'disabled' : ''}>${S.devices.filter(d => d.leds > 0).map(d => `<option value="${esc(d.key)}" ${d.key === dev.key ? 'selected' : ''}>${esc(devName(d))} (${d.leds} LEDs)</option>`).join('')}</select>
+      <input type="color" data-testid="paint-color" data-paintcolor value="${esc(UI.paintColor)}" title="Farbe">
+    </div>
+    <div class="seg">
+      <button data-ptool="brush" class="${UI.ptool !== 'eraser' ? 'on' : ''}">${icon('brush')} Pinsel</button>
+      <button data-ptool="eraser" data-testid="paint-eraser" class="${UI.ptool === 'eraser' ? 'on' : ''}">${icon('trash')} Radierer</button>
+      <button data-act="paint-fill" data-testid="paint-fill">${icon('droplet')} Füllen</button>
+      <button data-act="paint-clear">Leeren</button></div>
+    <canvas class="paint-canvas" data-testid="paint-canvas" data-paint-dev="${esc(dev.key)}" style="aspect-ratio:${L.cols} / ${L.rows}"></canvas>
+    <span class="hint">Klicken oder ziehen zum Malen. Radierte LEDs werden ${isPaint && (ly.params.transparent ?? true) ? 'durchsichtig (darunterliegende Ebenen scheinen durch)' : 'mit der Hintergrundfarbe der Ebene gefüllt'}.</span>
+  </div>`;
+}
+function paintLayerFor(sc, dev, create) {
+  let ly = curLayer();
+  if (ly && ly.effect === 'paint') return ly;
+  const ex = sc.layers.find(l => l.effect === 'paint' && l.target && l.target.key === dev.key);
+  if (ex) { UI.layerId = ex.id; return ex; }
+  if (!create) return null;
+  ly = { id: Math.random().toString(16).slice(2, 12), target: { type: 'device', key: dev.key }, effect: 'paint',
+    params: { ...(UI.paintDefaults || {}), transparent: false, bg: '#000000' }, paint: {}, span: 'zone', blend: 'normal', opacity: 1, enabled: true };
+  sc.layers.push(ly); UI.layerId = ly.id;
+  return ly;
+}
+function paintPixels(ly, dev, zi) {
+  ly.paint = ly.paint || {};
+  const k = `${dev.key}:${zi}`, n = dev.zones[zi].leds;
+  let a = ly.paint[k];
+  if (!Array.isArray(a)) a = [];
+  if (a.length < n) a = a.concat(new Array(n - a.length).fill(''));
+  ly.paint[k] = a.slice(0, n);
+  return ly.paint[k];
+}
+function drawPaint(c) {
+  const dev = device(c.dataset.paintDev); if (!dev) return;
+  const L = paintLayout(dev);
+  const box = c.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  const W = Math.max(10, box.width), H = Math.max(10, box.height);
+  if (c._w !== W || c._h !== H) { c.width = W * dpr; c.height = H * dpr; c._w = W; c._h = H; c._ctx = c.getContext('2d'); c._ctx.setTransform(dpr, 0, 0, dpr, 0, 0); }
+  const ctx = c._ctx, cw = W / L.cols, ch = H / L.rows, ly = curLayer();
+  const isPaint = ly && ly.effect === 'paint';
+  ctx.fillStyle = '#08080c'; ctx.fillRect(0, 0, W, H);
+  const bytes = DISP[dev.key] || BYTES[dev.key];
+  for (const b of L.blocks) {
+    const zi = dev.zones.indexOf(b.z), off = zoneOffset(dev, zi);
+    const px = isPaint && ly.paint ? (ly.paint[`${dev.key}:${zi}`] || []) : [];
+    b.map.forEach((row, r) => row.forEach((idx, col) => {
+      if (idx === null || idx === undefined) return;
+      const x = col * cw, y = (b.top + r) * ch;
+      const live = rgbAt(bytes, off + idx);
+      ctx.fillStyle = css(live); rr(ctx, x + 1.5, y + 1.5, cw - 3, ch - 3, Math.min(5, cw / 5)); ctx.fill();
+      const p = px[idx];
+      ctx.lineWidth = p ? 2 : 1; ctx.strokeStyle = p ? 'rgba(255,255,255,.85)' : 'rgba(255,255,255,.08)'; ctx.stroke();
+    }));
+  }
+}
+function paintHit(c, ev) {
+  const dev = device(c.dataset.paintDev); if (!dev) return null;
+  const L = paintLayout(dev), b = c.getBoundingClientRect();
+  const col = Math.floor((ev.clientX - b.left) / b.width * L.cols), row = Math.floor((ev.clientY - b.top) / b.height * L.rows);
+  for (const bl of L.blocks) {
+    if (row >= bl.top && row < bl.top + bl.map.length) {
+      const idx = (bl.map[row - bl.top] || [])[col];
+      if (idx === null || idx === undefined) return null;
+      return { dev, zi: dev.zones.indexOf(bl.z), idx };
+    }
+  }
+  return null;
+}
+function paintAt(c, ev) {
+  const hit = paintHit(c, ev); if (!hit) return;
+  const sc = editScene(), ly = paintLayerFor(sc, hit.dev, true);
+  const px = paintPixels(ly, hit.dev, hit.zi);
+  const v = UI.ptool === 'eraser' ? '' : UI.paintColor;
+  if (px[hit.idx] === v) return;
+  px[hit.idx] = v;
+  saveScene(false, 'stroke' + UI.strokeId);
+}
+function paintBulk(fill) {
+  const sc = editScene(), dev = paintDevice(curLayer()); if (!dev) return;
+  const ly = paintLayerFor(sc, dev, true);
+  dev.zones.forEach((z, zi) => { if (z.leds > 0) { const px = paintPixels(ly, dev, zi); px.fill(fill ? UI.paintColor : ''); } });
+  saveScene(true);
+}
+
+/* ------------------------------------------------------------ undo / redo (per scene) */
+const HIST = {};
+function hist(sid) { return HIST[sid] || (HIST[sid] = { undo: [], redo: [], last: null, key: null, t: 0 }); }
+function trackScene(sc) {
+  const h = hist(sc.id), now = JSON.stringify(sc);
+  if (h.last !== now && !h.pending) h.last = now;  // external change (API, other window): new baseline
+}
+function commit(sc, key) {
+  const h = hist(sc.id), now = JSON.stringify(sc);
+  if (h.last === null) { h.last = now; return; }
+  if (now === h.last) return;
+  const merge = key && h.key === key && Date.now() - h.t < 2000;
+  if (!merge) { h.undo.push(h.last); if (h.undo.length > 150) h.undo.shift(); h.redo = []; }
+  h.last = now; h.key = key || null; h.t = Date.now();
+}
+function restoreScene(sc, json) {
+  const snap = JSON.parse(json);
+  for (const k of Object.keys(sc)) delete sc[k];
+  Object.assign(sc, snap);
+  if (!sc.layers.some(l => l.id === UI.layerId)) UI.layerId = sc.layers[0] ? sc.layers[0].id : null;
+  clearTimeout(saveT);
+  hist(sc.id).pending = true;
+  api('save_scene', sc).catch(e => toast(e.message, true)).finally(() => { hist(sc.id).pending = false; });
+  renderPage(); renderQuick();
+}
+function undo() {
+  const sc = editScene(); if (!sc) return;
+  const h = hist(sc.id); if (!h.undo.length) return;
+  const cur = JSON.stringify(sc);
+  h.redo.push(cur); const prev = h.undo.pop(); h.last = prev; h.key = null;
+  restoreScene(sc, prev);
+}
+function redo() {
+  const sc = editScene(); if (!sc) return;
+  const h = hist(sc.id); if (!h.redo.length) return;
+  h.undo.push(JSON.stringify(sc)); const nxt = h.redo.pop(); h.last = nxt; h.key = null;
+  restoreScene(sc, nxt);
 }
 function targetEditor(ly) {
   const t = ly.target || { type: 'all' };
@@ -500,13 +820,16 @@ function fmt(v, p) { const n = +v; return (p.step < 1 ? n.toFixed(2).replace(/\.
 
 let saveT = null;
 function curLayer() { const sc = editScene(); return sc && sc.layers.find(l => l.id === UI.layerId); }
-function saveScene(rerender = false) {
+function saveScene(rerender = false, key = null) {
   clearTimeout(saveT);
   const sc = editScene();
-  saveT = setTimeout(() => api('save_scene', sc).catch(e => toast(e.message, true)), 90);
+  commit(sc, key);
+  const h = hist(sc.id); h.pending = true;
+  saveT = setTimeout(() => api('save_scene', sc).catch(e => toast(e.message, true)).finally(() => { h.pending = false; }), 90);
   if (rerender) { renderPage(); renderQuick(); }
+  else { const u = $('[data-testid="undo-btn"]'); if (u) u.classList.toggle('idle', !h.undo.length); }
 }
-function setParam(key, val, rerender = false) { const ly = curLayer(); if (!ly) return; ly.params[key] = val; saveScene(rerender); }
+function setParam(key, val, rerender = false, coalesce = false) { const ly = curLayer(); if (!ly) return; ly.params[key] = val; saveScene(rerender, coalesce ? 'p:' + ly.id + ':' + key : null); }
 
 /* ===================================================================
    COLOR PICKER POPOVER
@@ -570,6 +893,7 @@ function pageDevices() {
     <button class="btn" data-act="rescan">${icon('refresh')} Neu scannen</button></div>
   ${S.backend.demo ? `<div class="banner info">${icon('info')}<div class="grow"><b>Demo-Modus – deine Hardware als Nachbildung</b><span>Prisma steuert die echten Geräte über den OpenRGB-Dienst. Sobald er läuft, erscheinen hier deine echten Geräte.</span></div><button class="btn primary" data-go="settings">${icon('plug')} Einrichten</button></div>` : ''}
   <div id="conflicts">${conflictBanner()}</div>
+  ${backendsPanel()}
   <div class="dev-grid">${S.devices.map(deviceCard).join('')}</div>`;
 }
 function conflictBanner() {
@@ -593,6 +917,7 @@ function deviceCard(d) {
         ${mode === 'hw' ? `<select data-hwmode>${d.modes.filter(m => m.toLowerCase() !== 'direct').map(m => `<option ${ctl === 'hw:' + m ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select>` : ''}</div>
         ${mode === 'hw' ? '<span class="hint">Der Effekt läuft direkt im Gerät – spart CPU, aber ohne Prisma-Szenen.</span>' : ''}</div>
       <div class="field"><div class="lbl"><span>Helligkeit dieses Geräts</span><span class="dim">über 100 % = Boost für dunkle Szenen</span></div><div class="range"><input type="range" min="0" max="200" value="${cfg.brightness}" data-dev-bri style="--p:${cfg.brightness / 2}%"><output>${cfg.brightness}%</output></div></div>
+      ${['wled', 'hue', 'yeelight', 'govee'].includes(d.backend) ? `<div class="field"><div class="lbl"><span>Max. Bildrate</span><span class="dim">0 = automatisch (Protokoll-Limit)</span></div><input type="number" min="0" max="240" value="${cfg.max_fps || 0}" data-dev-maxfps style="width:110px"></div>` : ''}
       ${/wireless|lightspeed|hyperspeed|slipstream/i.test(d.name) ? `<div class="note">Funkgerät: max. 25 FPS, Farben werden jede Sekunde aufgefrischt. Die Grundhelligkeit stellst du am Gerät selbst ein (Helligkeitstaste).</div>` : ''}
       ${d.zones.map(z => zoneRow(d, z)).join('')}
     </div></div>`;
@@ -709,15 +1034,171 @@ document.addEventListener('input', e => {
 });
 
 /* ===================================================================
-   PAGE: SCHEDULE
+   PAGE: AUTOMATIK (schedule + smart automation + hotkeys)
    =================================================================== */
+const AUTO_STATE_ACTIONS = [['none', 'Nichts tun'], ['off', 'Licht aus'], ['dim', 'Dimmen'], ['scene', 'Szene wechseln']];
+const HK_ACTIONS = [['scene', 'Szene aktivieren'], ['power_toggle', 'Licht an/aus'], ['power_on', 'Licht an'], ['power_off', 'Licht aus'], ['bright_up', 'Heller (+10 %)'], ['bright_down', 'Dunkler (−10 %)'], ['next_scene', 'Nächste Szene']];
+function sceneOptions(sel, allowNone = false) {
+  return (allowNone ? `<option value="">– Szene wählen –</option>` : '') +
+    S.scenes.map(s => `<option value="${s.id}" ${sel === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('') +
+    (sel && !scene(sel) ? `<option value="${esc(sel)}" selected>(gelöschte Szene)</option>` : '');
+}
+function autoCfg() { return S.settings.automation || (S.settings.automation = { enabled: false, app_rules: [], hotkeys: [] }); }
 function pageSchedule() {
-  const list = S.schedule;
+  const list = S.schedule, a = autoCfg(), st = S.automation || {};
+  UI.newHk = UI.newHk || { combo: '', action: 'scene', scene: S.scenes[0] ? S.scenes[0].id : '' };
+  const sel = (attr, opts, v) => `<select ${attr}>${opts.map(([k, l]) => `<option value="${k}" ${v === k ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
   return `
-  <div class="page-head"><div><h1>Zeitplan</h1><p>Wechsle Szenen automatisch – z. B. abends warmes Licht, nachts aus.</p></div><div class="grow"></div>
+  <div class="page-head"><div><h1>Automatik</h1><p>Zeitplan, Spiele-Profile, Sperrbildschirm, Leerlauf und globale Tastenkürzel.</p></div><div class="grow"></div>
+    <div class="set-row auto-master"><div class="t"><b>Automatik aktiv</b><span id="autoState">${autoStateText(st)}</span></div><label class="switch"><input type="checkbox" data-auto="enabled" ${a.enabled ? 'checked' : ''}><span></span></label></div></div>
+  ${a.enabled ? '' : `<div class="banner info">${icon('info')}<div class="grow"><b>Automatik ist aus</b><span>Regeln, Sperrbildschirm-, Leerlauf-Verhalten und Tastenkürzel greifen erst, wenn du sie oben einschaltest. Der Zeitplan läuft immer.</span></div></div>`}
+  <div class="auto-grid">
+    <div class="card panel"><h4>${icon('eye')} Sperrbildschirm</h4>
+      <div class="field"><span class="lbl">Wenn Windows gesperrt ist</span>${sel('data-testid="automation-lock-select" data-auto="lock_action"', AUTO_STATE_ACTIONS, a.lock_action || 'none')}</div>
+      ${a.lock_action === 'scene' ? `<div class="field"><span class="lbl">Szene</span><select data-auto="lock_scene">${sceneOptions(a.lock_scene, true)}</select></div>` : ''}
+      ${a.lock_action === 'dim' ? `<span class="hint">Dimmt auf die Leerlauf-Helligkeit (${a.idle_dim ?? 20} %).</span>` : ''}
+    </div>
+    <div class="card panel"><h4>${icon('schedule')} Leerlauf</h4>
+      <div class="row"><div class="field" style="width:120px"><span class="lbl">Nach Minuten</span><input type="number" min="1" max="1440" value="${a.idle_minutes ?? 10}" data-auto="idle_minutes"></div>
+        <div class="field grow"><span class="lbl">Aktion</span>${sel('data-auto="idle_action"', AUTO_STATE_ACTIONS, a.idle_action || 'none')}</div></div>
+      ${['dim'].includes(a.idle_action) || a.lock_action === 'dim' ? `<div class="field"><span class="lbl">Helligkeit beim Dimmen</span><div class="range"><input type="range" min="0" max="100" value="${a.idle_dim ?? 20}" data-auto="idle_dim" style="--p:${a.idle_dim ?? 20}%"><output>${a.idle_dim ?? 20}%</output></div></div>` : ''}
+      ${a.idle_action === 'scene' ? `<div class="field"><span class="lbl">Szene</span><select data-auto="idle_scene">${sceneOptions(a.idle_scene, true)}</select></div>` : ''}
+      <span class="hint">Sobald du die Maus bewegst, kehrt das vorherige Licht zurück.</span>
+    </div>
+    <div class="card panel span2"><h4>${icon('target')} Spiele & Apps</h4>
+      <div class="row add-rule"><input type="text" data-testid="automation-app-process" id="newProc" placeholder="Prozess, z. B. spiel.exe" value="${esc(UI.newProc || '')}" style="flex:1">
+        <button class="btn sm ghost" data-act="auto-cur-app" title="Aktuell aktive App übernehmen">${icon('target')} Aktive App</button>
+        <button class="btn sm primary" data-testid="automation-add-app" data-act="auto-add-app">${icon('plus')} Regel</button></div>
+      <div class="rules">${a.app_rules.map((r, i) => `<div class="rule" data-rule="${i}">
+          <input type="text" data-app-proc value="${esc(r.process)}" placeholder="z. B. spiel.exe">
+          <span class="dim">→</span><select data-rule-scene>${sceneOptions(r.scene, true)}</select>
+          <label class="switch"><input type="checkbox" data-rule-en ${r.enabled !== false ? 'checked' : ''}><span></span></label>
+          <button class="btn icon ghost danger sm" data-rule-del>${icon('trash')}</button></div>`).join('') || '<div class="dim" style="font-size:12.5px">Noch keine Regeln. Wenn das Programm im Vordergrund ist, wechselt Prisma automatisch die Szene.</div>'}</div>
+    </div>
+    <div class="card panel span2"><h4>${icon('bolt')} Globale Tastenkürzel</h4>
+      <div class="row add-rule"><input type="text" readonly data-testid="automation-hotkey-input" data-hkrec placeholder="Hier klicken und Tasten drücken, z. B. Strg+Alt+F9" value="${esc(UI.newHk.combo)}" style="flex:1">
+        <select data-newhk="action">${HK_ACTIONS.map(([k, l]) => `<option value="${k}" ${UI.newHk.action === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        ${UI.newHk.action === 'scene' ? `<select data-newhk="scene">${sceneOptions(UI.newHk.scene)}</select>` : ''}
+        <button class="btn sm primary" data-act="auto-add-hk">${icon('plus')} Kürzel</button></div>
+      <div class="rules">${a.hotkeys.map((h, i) => {
+        const reg = (st.hotkeys || []).find(x => x.id === h.id);
+        return `<div class="rule" data-hk="${i}"><span class="kbd">${esc(h.combo || '–')}</span>
+          <select data-hk-action>${HK_ACTIONS.map(([k, l]) => `<option value="${k}" ${h.action === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
+          ${h.action === 'scene' ? `<select data-hk-scene>${sceneOptions(h.scene, true)}</select>` : '<span></span>'}
+          <span class="dim" style="font-size:11.5px">${a.enabled && h.enabled ? (reg && reg.registered ? 'aktiv' : 'belegt/ungültig') : 'aus'}</span>
+          <label class="switch"><input type="checkbox" data-hk-en ${h.enabled !== false ? 'checked' : ''}><span></span></label>
+          <button class="btn icon ghost danger sm" data-hk-del>${icon('trash')}</button></div>`;
+      }).join('') || '<div class="dim" style="font-size:12.5px">Noch keine Tastenkürzel. Sie funktionieren systemweit – auch in Spielen.</div>'}</div>
+    </div>
+  </div>
+  <div class="page-sub"><h2>${icon('schedule')} Zeitplan</h2><div class="grow"></div>
     <button class="btn" data-act="sched-templates">${icon('sparkles')} Vorlagen</button>
     <button class="btn primary" data-act="sched-add">${icon('plus')} Eintrag</button></div>
   <div class="sched">${list.length ? list.map((e, i) => schedItem(e, i)).join('') : `<div class="card empty">${icon('schedule')}<div>Noch keine Einträge. Lege einen an oder nimm eine Vorlage.</div></div>`}</div>`;
+}
+function autoStateText(st) {
+  if (!st) return '';
+  const parts = [];
+  if (st.locked) parts.push('Windows gesperrt');
+  parts.push(`Leerlauf ${Math.round(+st.idle_s || 0)} s`);
+  if (st.active_app) parts.push('Vordergrund: ' + esc(st.active_app));
+  return parts.join(' · ');
+}
+let autoT = null;
+function saveAuto(patch, rerender = true) {
+  Object.assign(autoCfg(), patch);
+  clearTimeout(autoT);
+  autoT = setTimeout(async () => {
+    try { const r = await api('set_automation', autoCfg()); if (r) S.settings.automation = r; if (rerender && UI.page === 'schedule') renderPage(); }
+    catch (e) { toast(e.message, true); }
+  }, 60);
+  if (rerender) renderPage();
+}
+function comboFromEvent(e) {
+  const k = e.key;
+  if (['Control', 'Alt', 'Shift', 'Meta', 'AltGraph'].includes(k)) return null;
+  let key = k.length === 1 ? k.toUpperCase() : k;
+  const map = { ' ': 'Space', ArrowLeft: 'Left', ArrowRight: 'Right', ArrowUp: 'Up', ArrowDown: 'Down', Escape: 'Esc', '+': 'Plus', '-': 'Minus' };
+  key = map[k] || key;
+  const mods = [e.ctrlKey && 'Ctrl', e.altKey && 'Alt', e.shiftKey && 'Shift', e.metaKey && 'Win'].filter(Boolean);
+  return mods.length ? [...mods, key].join('+') : null;
+}
+
+/* ===================================================================
+   LAN BACKENDS (Devices page)
+   =================================================================== */
+const BK_KINDS = [['wled', 'WLED'], ['hue', 'Philips Hue'], ['yeelight', 'Yeelight'], ['govee', 'Govee LAN']];
+const BK_PORTS = { wled: 21324, hue: 80, yeelight: 55443, govee: 4003 };
+function backendsPanel() {
+  UI.bk = UI.bk || { kind: 'wled', name: '', host: '', port: '', leds: '30', protocol: 'udp', user: '', light_id: '1' };
+  const b = UI.bk, list = S.backends || [];
+  const inp = (f, ph, type = 'text', extra = '') => `<input type="${type}" data-bk="${f}" data-testid="backend-${f}-input" value="${esc(b[f] ?? '')}" placeholder="${esc(ph)}" ${extra}>`;
+  return `<div class="card panel lan"><h4>${icon('wifi')} Netzwerk-Geräte <span class="dim" style="font-weight:500;font-size:12px">WLED · Philips Hue · Yeelight · Govee</span></h4>
+    <div class="lan-form">
+      <select data-testid="backend-kind-select" data-bk="kind">${BK_KINDS.map(([k, l]) => `<option value="${k}" ${b.kind === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
+      ${inp('name', 'Name (optional)')}
+      ${inp('host', 'IP-Adresse, z. B. 192.168.1.50')}
+      ${inp('port', 'Port ' + BK_PORTS[b.kind], 'number', 'min="1" max="65535"')}
+      ${b.kind === 'wled' ? inp('leds', 'LEDs', 'number', 'min="1" max="4096"') + `<select data-bk="protocol"><option value="udp" ${b.protocol !== 'ddp' ? 'selected' : ''}>UDP (DRGB/DNRGB)</option><option value="ddp" ${b.protocol === 'ddp' ? 'selected' : ''}>DDP</option></select>` : ''}
+      ${b.kind === 'hue' ? inp('user', 'API-Benutzername der Bridge') + inp('light_id', 'Licht-ID', 'text') : ''}
+      <button class="btn primary" data-testid="backend-add-btn" data-act="backend-add">${icon('plus')} Hinzufügen</button>
+      <button class="btn" data-testid="backend-discover-btn" data-act="backend-discover" ${UI.discovering ? 'disabled' : ''}>${icon('search')} ${UI.discovering ? 'Suche …' : 'Im Netzwerk suchen'}</button>
+    </div>
+    ${b.kind === 'hue' ? '<span class="hint">Hue: Benutzername einmalig per Link-Taste an der Bridge erzeugen (POST /api mit devicetype). Prisma sendet max. 10 Updates/s.</span>' : ''}
+    ${b.kind === 'yeelight' ? '<span class="hint">Yeelight: „LAN-Steuerung“ in der Yeelight-App aktivieren. Farben werden max. 1×/s aktualisiert (Gerätelimit).</span>' : ''}
+    ${b.kind === 'govee' ? '<span class="hint">Govee: „LAN Control“ in der Govee-Home-App aktivieren. Max. 25 Updates/s.</span>' : ''}
+    ${UI.found && UI.found.length ? `<div class="found">${UI.found.map((f, i) => `<div class="rule"><b>${esc(f.name)}</b><span class="dim">${esc(f.kind)} · ${esc(f.host)}:${f.port}</span><button class="btn sm" data-found="${i}">${icon('plus')} Übernehmen</button></div>`).join('')}</div>` : UI.found ? '<span class="hint">Keine neuen Geräte gefunden.</span>' : ''}
+    <div class="rules">${list.map(x => `<div class="rule"><span class="bk-dot ${x.status === 'offline' ? 'bad' : x.status === 'deaktiviert' ? '' : 'ok'}"></span>
+        <b>${esc(x.name)}</b><span class="dim">${esc((BK_KINDS.find(k => k[0] === x.kind) || [, x.kind])[1])} · ${esc(x.host)}:${x.port}${x.kind === 'wled' ? ` · ${x.leds} LEDs · ${String(x.protocol || 'udp').toUpperCase()}` : ''}</span>
+        <span class="dim" title="${esc(x.error || '')}">${esc(x.status || '')}</span>
+        <button class="btn icon ghost danger sm" data-testid="backend-remove-btn" data-backend-del="${esc(x.id)}" title="Entfernen">${icon('trash')}</button></div>`).join('')}</div>
+  </div>`;
+}
+async function backendAdd(cfg) {
+  const kind = cfg.kind;
+  const host = String(cfg.host || '').trim();
+  const port = cfg.port === '' || cfg.port === undefined ? BK_PORTS[kind] : +cfg.port;
+  if (!host || /\s/.test(host)) return toast('Bitte eine gültige IP-Adresse oder einen Hostnamen eingeben', true);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return toast('Port muss zwischen 1 und 65535 liegen', true);
+  const out = { name: String(cfg.name || '').trim() || `${(BK_KINDS.find(k => k[0] === kind) || [, kind])[1]} ${host}`, host, port };
+  if (kind === 'wled') {
+    const leds = +cfg.leds || 30;
+    if (!Number.isInteger(leds) || leds < 1 || leds > 4096) return toast('LED-Anzahl muss zwischen 1 und 4096 liegen', true);
+    out.leds = leds; out.protocol = cfg.protocol === 'ddp' ? 'ddp' : 'udp';
+  }
+  if (kind === 'hue') { out.user = String(cfg.user || '').trim(); out.light_id = String(cfg.light_id || '1').trim(); }
+  try {
+    await api('backend_add', kind, out);
+    toast(`${out.name} hinzugefügt`);
+    UI.bk = { ...UI.bk, name: '', host: '' };
+    await refresh(); renderPage();
+  } catch (e) { toast(e.message, true); }
+}
+
+/* ===================================================================
+   SETTINGS: ambilight + audio
+   =================================================================== */
+function ambilightPanel() {
+  const a = S.settings.ambilight || {}, st = S.ambilight || {};
+  return `<div class="card panel"><h4>${icon('monitor')} Ambilight</h4>
+    <div class="set-row"><div class="t"><b>Bildschirmfarben auf die LEDs</b><span>${st.available === false ? 'Bildschirmaufnahme nicht verfügbar.' : 'DXGI-Aufnahme (dxcam) mit bis zu 240 FPS, Fallback mss.'}${st.error ? ' ' + esc(st.error) : ''}</span></div>${ambToggleHtml()}</div>
+    <div class="row"><div class="field" style="width:120px"><span class="lbl">Monitor</span><input type="number" min="0" max="15" value="${a.monitor ?? 0}" data-ambset="monitor"></div>
+      <div class="field grow"><span class="lbl">Bildbereich</span><div class="seg">${[['edge', 'Bildrand (TV)'], ['full', 'Ganzes Bild (2D)']].map(([v, l]) => `<button data-ambmode="${v}" class="${a.mode === v ? 'on' : ''}">${l}</button>`).join('')}</div></div></div>
+    <div class="set-row"><div class="t"><b>Schwarze Balken ignorieren</b><span>Letterbox/Pillarbox bei Filmen erkennen und abschneiden.</span></div><label class="switch"><input type="checkbox" data-ambset="black_bars" ${a.black_bars ? 'checked' : ''}><span></span></label></div>
+    <div class="field"><div class="lbl"><span>Glättung</span></div><div class="range"><input type="range" min="0" max="95" value="${Math.round((a.smoothing ?? .35) * 100)}" data-ambset="smoothing" style="--p:${(a.smoothing ?? .35) * 100 / .95}%"><output>${Math.round((a.smoothing ?? .35) * 100)}%</output></div></div>
+    <div class="field"><span class="lbl">Aufnahmerate</span><div class="seg">${[30, 60, 120].map(f => `<button data-ambfps="${f}" class="${+a.fps === f ? 'on' : ''}">${f} FPS</button>`).join('')}</div>
+      <span class="hint">Die LEDs werden mit der Bildrate der Engine aktualisiert; Positionen kommen aus dem 2D-Canvas im Studio.</span></div>
+  </div>`;
+}
+function audioPanel() {
+  return `<div class="field"><span class="lbl">Audioquelle (Loopback)</span>${audioSelectHtml()}<span class="hint">Musik-Effekte und der Visualizer hören auf dieses Ausgabegerät.</span></div>`;
+}
+let ambQ = Promise.resolve();
+function setAmb(patch) {
+  UI.ambT = Date.now();
+  Object.assign(S.settings.ambilight, patch);
+  ambQ = ambQ.then(() => api('set_ambilight', patch)).then(r => { if (r) { S.ambilight = r; } }).catch(e => toast(e.message, true));
+  return ambQ;
 }
 function schedItem(e, i) {
   const days = e.days || [0, 1, 2, 3, 4, 5, 6];
@@ -775,9 +1256,11 @@ function pageSettings() {
       ${rg('smoothing', 'Bewegungsglättung', 0, 80, 1, '%')}
       <span class="hint" id="perfInfo" style="margin-top:-8px"></span>
       ${rg('transition_ms', 'Überblendzeit beim Szenenwechsel', 0, 3000, 50, ' ms')}
-      ${rg('audio_gain', 'Musik-Empfindlichkeit', 20, 300, 5, '%')}
+      ${rg('audio_gain', 'Musik-Empfindlichkeit', 0, 300, 5, '%')}
+      ${audioPanel()}
       ${S.audio.error ? `<div class="note warn">${esc(S.audio.error)}</div>` : ''}
     </div>
+    ${ambilightPanel()}
     <div class="card panel"><h4>Updates</h4>${updatePanel()}
       ${sw('auto_update', 'Updates automatisch installieren', 'Prisma prüft alle 6 Stunden auf GitHub und aktualisiert sich selbst. Einstellungen und Szenen bleiben erhalten.')}
     </div>
@@ -818,10 +1301,10 @@ document.addEventListener('click', async e => {
     return setParam(x.dataset.rmstop, cols, true);
   }
   if (d.win) { if (d.win === 'close') return api('win', 'close'); return api('win', d.win); }
-  if (t.id === 'pw') { const on = !S.settings.power; S.settings.power = on; renderMaster(); updateChrome(); return api('set_power', on); }
+  if (t.id === 'pw') { const on = !S.settings.power; S.settings.power = on; UI.powerT = Date.now(); renderMaster(); updateChrome(); return api('set_power', on); }
   if (d.go) return go(d.go);
   if (d.fav !== undefined && t.matches('[data-fav]')) { e.stopPropagation(); const on = !S.favorites.includes(d.fav); S.favorites = await api('set_favorite', d.fav, on); renderQuick(); if (UI.page === 'scenes') renderPage(); return; }
-  if (d.scene && t.matches('[data-scene]')) { S.settings.active_scene = d.scene; S.settings.power = true; await api('set_scene', d.scene); renderQuick(); renderMaster(); if (UI.page === 'scenes') renderPage(); return; }
+  if (d.scene && t.matches('[data-scene]')) { S.settings.active_scene = d.scene; S.settings.power = true; UI.sceneT = UI.powerT = Date.now(); await api('set_scene', d.scene); renderQuick(); renderMaster(); if (UI.page === 'scenes') renderPage(); return; }
   if (d.cat) { UI.cat = d.cat; return renderPage(); }
   if (d.edit) { UI.editId = d.edit; UI.layerId = null; UI.tab = 'effect'; return go('studio'); }
   if (d.dup) { const s = await api('duplicate_scene', d.dup); await refresh(); UI.editId = s.id; UI.layerId = null; toast('Szene dupliziert'); return go('studio'); }
@@ -874,7 +1357,7 @@ async function action(a, t) {
   switch (a) {
     case 'new-scene': { const s = await api('new_scene', 'Neue Szene'); await refresh(); UI.editId = s.id; UI.layerId = null; UI.tab = 'effect'; return go('studio'); }
     case 'add-layer': {
-      const l = { id: Math.random().toString(16).slice(2, 12), target: { type: 'fans' }, effect: 'rotor', params: await api('effect_defaults', 'rotor'), span: 'zone', enabled: true };
+      const l = { id: Math.random().toString(16).slice(2, 12), target: { type: 'fans' }, effect: 'rotor', params: await api('effect_defaults', 'rotor'), span: 'zone', blend: 'normal', opacity: 1, enabled: true, paint: {} };
       sc.layers.push(l); UI.layerId = l.id; UI.tab = 'effect'; return saveScene(true);
     }
     case 'del-layer': sc.layers = sc.layers.filter(l => l.id !== UI.layerId); UI.layerId = null; return saveScene(true);
@@ -887,7 +1370,7 @@ async function action(a, t) {
     }
     case 'import': {
       const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.json';
-      inp.onchange = async () => { try { const j = JSON.parse(await inp.files[0].text()); const s = await api('import_scene', j.scene || j); await refresh(); UI.editId = s.id; toast('Szene importiert'); go('studio'); } catch (e) { toast('Ungültige Datei', true); } };
+      inp.onchange = async () => { try { const j = JSON.parse(await inp.files[0].text()); const s = await api('import_scene', j.scene || j); await api('set_scene', s.id); UI.sceneT = Date.now(); await refresh(); UI.editId = s.id; UI.layerId = null; toast('Szene importiert'); go('studio'); } catch (e) { toast('Ungültige Datei', true); } };
       return inp.click();
     }
     case 'rescan': await api('openrgb_rescan'); await refresh(); toast('Geräte neu eingelesen'); return renderPage();
@@ -899,6 +1382,27 @@ async function action(a, t) {
     case 'reset-color': await api('set_settings', { gamma: 1, saturation: 100, wb_r: 100, wb_g: 100, wb_b: 100 }); await refresh(); return renderPage();
     case 'reset-scenes': if (!confirm('Alle Standard-Szenen auf Werkszustand zurücksetzen? Eigene Szenen bleiben erhalten.')) return; await api('reset_scenes'); await refresh(); toast('Standard-Szenen wiederhergestellt'); return renderPage();
     case 'quit': return api('win', 'quit');
+    case 'undo': return undo();
+    case 'redo': return redo();
+    case 'paint-fill': return paintBulk(true);
+    case 'paint-clear': return paintBulk(false);
+    case 'backend-add': return backendAdd(UI.bk);
+    case 'backend-discover': {
+      UI.discovering = true; renderPage();
+      try { UI.found = await api('backend_discover', UI.bk.kind); } catch (e) { UI.found = []; toast(e.message, true); }
+      UI.discovering = false; return renderPage();
+    }
+    case 'auto-cur-app': { const st = await api('automation_status'); UI.newProc = st.active_app || ''; const i = $('#newProc'); if (i) i.value = UI.newProc; if (!st.active_app) toast('Keine Vordergrund-App erkannt', true); return; }
+    case 'auto-add-app': {
+      const a = autoCfg(), proc = (($('#newProc') || {}).value || '').trim();
+      a.app_rules.push({ process: proc, scene: S.settings.active_scene || (S.scenes[0] && S.scenes[0].id), enabled: true });
+      UI.newProc = ''; return saveAuto({});
+    }
+    case 'auto-add-hk': {
+      const h = UI.newHk; if (!h.combo) return toast('Erst ins Feld klicken und die Tastenkombination drücken', true);
+      autoCfg().hotkeys.push({ combo: h.combo, action: h.action, scene: h.action === 'scene' ? (h.scene || (S.scenes[0] && S.scenes[0].id)) : null, enabled: true });
+      UI.newHk = { ...h, combo: '' }; return saveAuto({});
+    }
     case 'upd-check': S.update = await api('update_check'); return renderPage();
     case 'upd-install': S.update = await api('update_install'); toast('Update wird installiert …'); return renderPage();
     case 'sched-add': S.schedule.push({ time: '22:00', action: 'scene', scene: 'night', days: [0, 1, 2, 3, 4, 5, 6], enabled: true }); return saveSchedule();
@@ -917,8 +1421,8 @@ document.addEventListener('input', e => {
   const d = t.dataset;
   if (t.id === 'masterR') { $('#mval').textContent = t.value + '%'; S.settings.master = +t.value; throttle('master', () => api('set_settings', { master: +t.value })); return; }
   if (t.id === 'q') { UI.q = t.value; const pos = t.selectionStart; renderPage(); const n = $('#q'); n.focus(); n.setSelectionRange(pos, pos); return; }
-  if (d.p) { const ef = effect(curLayer().effect); const p = ef.params.find(x => x.key === d.p); t.nextElementSibling.textContent = fmt(t.value, p); return setParam(d.p, +t.value); }
-  if (t.id === 'scName' || t.id === 'scDesc' || t.id === 'scCat') { const sc = editScene(); sc[{ scName: 'name', scDesc: 'desc', scCat: 'category' }[t.id]] = t.value; saveScene(); throttle('quick', renderQuick, 300); return; }
+  if (d.p) { const ef = effect(curLayer().effect); const p = ef.params.find(x => x.key === d.p); t.nextElementSibling.textContent = fmt(t.value, p); return setParam(d.p, +t.value, false, true); }
+  if (t.id === 'scName' || t.id === 'scDesc' || t.id === 'scCat') { const sc = editScene(); sc[{ scName: 'name', scDesc: 'desc', scCat: 'category' }[t.id]] = t.value; saveScene(false, 'meta:' + t.id); throttle('quick', renderQuick, 300); return; }
   if (d.setr) { const step = +t.step; t.nextElementSibling.textContent = fmtS(t.value, step, d.unit || ''); S.settings[d.setr] = +t.value; throttle('set' + d.setr, () => api('set_settings', { [d.setr]: +t.value })); return; }
   if (d.devBri !== undefined) { const dv = device(t.closest('[data-dev]').dataset.dev); t.nextElementSibling.textContent = t.value + '%'; dv.cfg.brightness = +t.value; throttle('db' + dv.key, () => api('set_device', dv.key, { brightness: +t.value })); return; }
   if (d.zoff !== undefined) { const { dv, zi } = zoneCtx(t); t.nextElementSibling.textContent = t.value + '%'; dv.cfg.zones[zi].offset = +t.value; throttle('zo' + dv.key + zi, () => api('set_zone', dv.key, zi, { offset: +t.value })); return; }
@@ -950,6 +1454,176 @@ const thr = {};
 function throttle(k, fn, ms = 60) { if (thr[k]) { thr[k].fn = fn; return; } thr[k] = { fn }; setTimeout(() => { const f = thr[k].fn; delete thr[k]; f(); }, ms); }
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closePicker(); });
 
+/* ===================================================================
+   EVENTS: studio 2.0, paint, spatial canvas, automation, LAN backends
+   =================================================================== */
+document.addEventListener('click', async e => {
+  if (UI.suppressClick && Date.now() - UI.suppressClick < 300) { e.stopImmediatePropagation(); e.preventDefault(); UI.suppressClick = 0; return; }
+  const t = e.target.closest('[data-ptool],[data-ambmode],[data-ambfps],[data-backend-del],[data-found],[data-rule-del],[data-hk-del]');
+  if (!t) return;
+  const d = t.dataset;
+  if (d.ptool) { UI.ptool = d.ptool; for (const b of $$('[data-ptool]')) b.classList.toggle('on', b.dataset.ptool === d.ptool); return; }
+  if (d.ambmode) { setAmb({ mode: d.ambmode }); for (const b of $$('[data-ambmode]')) b.classList.toggle('on', b.dataset.ambmode === d.ambmode); return; }
+  if (d.ambfps) { setAmb({ fps: +d.ambfps }); for (const b of $$('[data-ambfps]')) b.classList.toggle('on', b.dataset.ambfps === d.ambfps); return; }
+  if (d.backendDel) {
+    await api('backend_remove', d.backendDel).catch(err => toast(err.message, true));
+    await refresh(); toast('Gerät entfernt'); return renderPage();
+  }
+  if (d.found !== undefined) { const f = UI.found[+d.found]; UI.found.splice(+d.found, 1); return backendAdd({ ...UI.bk, ...f, leds: UI.bk.leds }); }
+  if (d.ruleDel !== undefined) { const a = autoCfg(); a.app_rules.splice(+t.closest('[data-rule]').dataset.rule, 1); return saveAuto({}); }
+  if (d.hkDel !== undefined) { const a = autoCfg(); a.hotkeys.splice(+t.closest('[data-hk]').dataset.hk, 1); return saveAuto({}); }
+}, true);
+
+document.addEventListener('input', e => {
+  const t = e.target, d = t.dataset;
+  if (d.lyop !== undefined) {
+    const ly = curLayer(); if (!ly) return;
+    const v = clamp(+t.value, 0, 100);
+    ly.opacity = Math.round(v) / 100; t.nextElementSibling.textContent = Math.round(v) + '%';
+    return saveScene(false, 'op:' + ly.id);
+  }
+  if (d.paintcolor !== undefined) { UI.paintColor = t.value; return; }
+  if (d.bk) { UI.bk[d.bk] = t.value; return; }
+  if (t.id === 'newProc') { UI.newProc = t.value; return; }
+  if (d.ambset === 'smoothing') { t.nextElementSibling.textContent = t.value + '%'; throttle('ambsm', () => setAmb({ smoothing: +t.value / 100 }), 120); return; }
+  if (d.auto === 'idle_dim') { t.nextElementSibling.textContent = t.value + '%'; autoCfg().idle_dim = +t.value; throttle('autodim', () => saveAuto({}, false), 200); return; }
+});
+
+document.addEventListener('change', async e => {
+  const t = e.target, d = t.dataset;
+  if (d.lyblend !== undefined) { const ly = curLayer(); if (!ly) return; ly.blend = t.value; return saveScene(true); }
+  if (d.lyop !== undefined) { const ly = curLayer(); if (ly) { ly.opacity = clamp(+t.value, 0, 100) / 100; saveScene(false, 'op:' + ly.id); } return; }
+  if (d.paintcolor !== undefined) { UI.paintColor = t.value; return; }
+  if (d.paintdev !== undefined) { UI.paintDev = t.value; const ly = curLayer(); if (ly && ly.effect === 'paint' && ly.target && ly.target.type !== 'device') UI.paintDev = t.value; return renderPage(); }
+  if (d.audiodev !== undefined) {
+    const v = t.value || null; S.settings.audio_device = v;
+    for (const o of $$('[data-audiodev]')) if (o !== t) o.value = t.value;
+    return api('set_audio_device', v).catch(err => toast(err.message, true));
+  }
+  if (d.ambon !== undefined) { for (const o of $$('[data-ambon]')) o.checked = t.checked; return setAmb({ enabled: t.checked }); }
+  if (d.ambset) {
+    const v = t.type === 'checkbox' ? t.checked : t.type === 'range' ? +t.value / 100 : +t.value;
+    return setAmb({ [d.ambset]: v });
+  }
+  if (d.bk) {
+    UI.bk[d.bk] = t.value;
+    if (d.bk === 'kind') { UI.bk.port = ''; UI.found = null; renderPage(); }
+    return;
+  }
+  if (d.auto) {
+    const v = t.type === 'checkbox' ? t.checked : t.type === 'number' || t.type === 'range' ? +t.value : (t.value || null);
+    const patch = { [d.auto]: v };
+    if (d.auto === 'lock_action' && v === 'scene' && !autoCfg().lock_scene) patch.lock_scene = (scene('night') || S.scenes[0] || {}).id || null;
+    if (d.auto === 'idle_action' && v === 'scene' && !autoCfg().idle_scene) patch.idle_scene = (scene('night') || S.scenes[0] || {}).id || null;
+    return saveAuto(patch);
+  }
+  if (d.appProc !== undefined) { autoCfg().app_rules[+t.closest('[data-rule]').dataset.rule].process = t.value.trim(); return saveAuto({}, false); }
+  if (d.ruleScene !== undefined) { autoCfg().app_rules[+t.closest('[data-rule]').dataset.rule].scene = t.value || null; return saveAuto({}, false); }
+  if (d.ruleEn !== undefined) { autoCfg().app_rules[+t.closest('[data-rule]').dataset.rule].enabled = t.checked; return saveAuto({}, false); }
+  if (d.hkAction !== undefined) { const h = autoCfg().hotkeys[+t.closest('[data-hk]').dataset.hk]; h.action = t.value; if (t.value === 'scene' && !h.scene) h.scene = S.scenes[0] && S.scenes[0].id; return saveAuto({}); }
+  if (d.hkScene !== undefined) { autoCfg().hotkeys[+t.closest('[data-hk]').dataset.hk].scene = t.value || null; return saveAuto({}, false); }
+  if (d.hkEn !== undefined) { autoCfg().hotkeys[+t.closest('[data-hk]').dataset.hk].enabled = t.checked; return saveAuto({}); }
+  if (d.newhk) { UI.newHk[d.newhk] = t.value; if (d.newhk === 'action') renderPage(); return; }
+  if (d.devMaxfps !== undefined) { const dv = device(t.closest('[data-dev]').dataset.dev); const v = clamp(+t.value || 0, 0, 240); dv.cfg.max_fps = v; return api('set_device', dv.key, { max_fps: v }); }
+});
+
+/* ------------------------------------------------------------ keyboard: undo/redo + hotkey recorder */
+document.addEventListener('keydown', e => {
+  const t = e.target;
+  if (t && t.dataset && t.dataset.hkrec !== undefined) {
+    if (e.key === 'Tab') return;
+    e.preventDefault();
+    if (e.key === 'Backspace' || e.key === 'Delete') { UI.newHk.combo = ''; t.value = ''; return; }
+    const c = comboFromEvent(e); if (c) { UI.newHk.combo = c; t.value = c; }
+    return;
+  }
+  const typing = t && (t.isContentEditable || (t.tagName === 'INPUT' && !['range', 'checkbox', 'color', 'button'].includes(t.type)) || t.tagName === 'TEXTAREA');
+  if (UI.page !== 'studio' || typing || !(e.ctrlKey || e.metaKey)) return;
+  const k = e.key.toLowerCase();
+  if (k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
+  else if (k === 'y' || (k === 'z' && e.shiftKey)) { e.preventDefault(); redo(); }
+});
+
+/* ------------------------------------------------------------ pointer: layer drag & drop, spatial canvas, paint */
+document.addEventListener('pointerdown', e => {
+  if (e.button !== 0) return;
+  const t = e.target;
+  // paint strokes
+  const pc = t.closest('canvas[data-paint-dev]');
+  if (pc) {
+    e.preventDefault();
+    UI.strokeId = (UI.strokeId || 0) + 1;
+    UI.painting = pc; paintAt(pc, e);
+    return;
+  }
+  // spatial canvas: move / resize device rectangles
+  const box = t.closest('.sp-dev');
+  if (box) {
+    e.preventDefault();
+    const sp = box.closest('.spatial'), r = sp.getBoundingClientRect(), dv = device(box.dataset.canvasDev);
+    if (!dv) return;
+    UI.spDrag = { box, dv, sp: r, x0: e.clientX, y0: e.clientY, c0: { ...dv.cfg.canvas }, resize: !!t.closest('[data-sp-resize]'), moved: false };
+    UI.dragging = true;
+    return;
+  }
+  // layer list reordering
+  const item = t.closest('[data-testid="layer-item"]');
+  if (item && !t.closest('.switch')) UI.lDrag = { id: item.dataset.layer, x0: e.clientX, y0: e.clientY, active: false, el: item };
+});
+document.addEventListener('pointermove', e => {
+  if (UI.painting) { if (e.buttons & 1) paintAt(UI.painting, e); return; }
+  const sd = UI.spDrag;
+  if (sd) {
+    const dx = (e.clientX - sd.x0) / sd.sp.width, dy = (e.clientY - sd.y0) / sd.sp.height;
+    if (Math.abs(dx) + Math.abs(dy) > .002) sd.moved = true;
+    const c = { ...sd.c0 };
+    if (sd.resize) { c.w = clamp(sd.c0.w + dx, .03, 1 - c.x); c.h = clamp(sd.c0.h + dy, .03, 1 - c.y); }
+    else { c.x = clamp(sd.c0.x + dx, 0, 1 - c.w); c.y = clamp(sd.c0.y + dy, 0, 1 - c.h); }
+    sd.c = c;
+    Object.assign(sd.box.style, { left: c.x * 100 + '%', top: c.y * 100 + '%', width: c.w * 100 + '%', height: c.h * 100 + '%' });
+    return;
+  }
+  const ld = UI.lDrag;
+  if (ld) {
+    if (!ld.active && Math.hypot(e.clientX - ld.x0, e.clientY - ld.y0) > 5) { ld.active = true; ld.el.classList.add('dragging'); UI.dragging = true; }
+    if (ld.active) {
+      const over = document.elementFromPoint(e.clientX, e.clientY);
+      const tgt = over && over.closest('[data-testid="layer-item"]');
+      for (const it of $$('[data-testid="layer-item"]')) it.classList.toggle('drop', it === tgt && it !== ld.el);
+    }
+  }
+});
+document.addEventListener('pointerup', async e => {
+  if (UI.painting) { UI.painting = null; renderPage(); return; }
+  const sd = UI.spDrag;
+  if (sd) {
+    UI.spDrag = null; UI.dragging = false;
+    if (!sd.moved || !sd.c) return;
+    sd.dv.cfg.canvas = sd.c;
+    try { const r = await api('set_device_layout', sd.dv.key, sd.c); if (r) { sd.dv.cfg.canvas = r.canvas; sd.dv.xy = r.xy; } } catch (err) { toast(err.message, true); }
+    return;
+  }
+  const ld = UI.lDrag; UI.lDrag = null;
+  if (!ld || !ld.active) return;
+  UI.dragging = false; UI.suppressClick = Date.now();
+  const over = document.elementFromPoint(e.clientX, e.clientY);
+  const tgt = over && over.closest('[data-testid="layer-item"]');
+  const sc = editScene();
+  if (tgt && sc && tgt.dataset.layer !== ld.id) {
+    const from = sc.layers.findIndex(l => l.id === ld.id), to = sc.layers.findIndex(l => l.id === tgt.dataset.layer);
+    if (from >= 0 && to >= 0) { const [m] = sc.layers.splice(from, 1); sc.layers.splice(to, 0, m); return saveScene(true); }
+  }
+  renderPage();
+});
+document.addEventListener('dblclick', async e => {
+  const box = e.target.closest('.sp-dev'); if (!box) return;
+  const dv = device(box.dataset.canvasDev); if (!dv) return;
+  const c = { ...dv.cfg.canvas, rotation: ((dv.cfg.canvas.rotation || 0) + 15) % 360 };
+  box.style.transform = `rotate(${c.rotation}deg)`;
+  const r = await api('set_device_layout', dv.key, c).catch(err => toast(err.message, true));
+  if (r) { dv.cfg.canvas = r.canvas; dv.xy = r.xy; }
+});
+
 /* ------------------------------------------------------------ boot */
 function initWin() {
   const ic = { min: 'min', max: 'max', close: 'close' };
@@ -961,6 +1635,6 @@ function initWin() {
   initWin();
   try { await refresh(); } catch (e) { $('#main').innerHTML = `<div class="page"><div class="empty">${icon('warn')}<div>Verbindung zum Prisma-Dienst fehlgeschlagen.</div></div></div>`; return; }
   renderPage();
-  poll();
+  connectWs();
   requestAnimationFrame(raf);
 })();

@@ -13,14 +13,25 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
 
-from .version import VERSION, REPO
+from .version import VERSION, REPO, UPSTREAM_REPO
 
 log = logging.getLogger("prisma.update")
 UA = {"User-Agent": "Prisma-Updater", "Accept": "application/vnd.github+json"}
+
+
+def is_frozen():
+    return bool(getattr(sys, "frozen", False))
+
+
+def _is_upstream_repo(repo):
+    r = (repo or "").strip().lower()
+    up = (UPSTREAM_REPO or "tn082k6/prisma-rgb").strip().lower()
+    return not r or r == up or r.startswith("tn082k6/")
 
 
 def _ver(s):
@@ -38,36 +49,60 @@ class Updater:
         self.store = store
         self.app_dir = Path(app_dir)
         self.state = {"current": VERSION, "latest": None, "available": False, "notes": "",
-                      "checking": False, "installing": False, "error": "", "checked_at": 0}
+                      "checking": False, "installing": False, "error": "", "checked_at": 0,
+                      "frozen": is_frozen(), "repo": REPO}
         self._release = None
-        threading.Thread(target=self._loop, daemon=True, name="updater").start()
+        if not is_frozen():
+            threading.Thread(target=self._loop, daemon=True, name="updater").start()
 
     # ------------------------------------------------------------------ public
     def check(self):
-        self.state.update(checking=True, error="")
+        if _is_upstream_repo(REPO):
+            self._release = None
+            self.state.update(checking=False, available=False, error="Upstream-Updates deaktiviert.",
+                              checked_at=time.time())
+            return self.state
+        self.state.update(checking=True, available=False, error="")
+        self._release = None
         try:
             req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest", headers=UA)
             with urllib.request.urlopen(req, timeout=15) as r:
                 rel = json.loads(r.read().decode("utf-8"))
-            latest = rel.get("tag_name", "")
+            if not isinstance(rel, dict):
+                raise ValueError("Ungültige Release-Antwort")
+            latest = (rel.get("tag_name") or "").strip()
             self._release = rel
             skipped = latest and latest == self.store.settings.get("update_skip")
-            self.state.update(latest=latest.lstrip("v"), notes=(rel.get("body") or "")[:2000],
-                              available=_ver(latest) > _ver(VERSION) and not skipped, checked_at=time.time())
+            self.state.update(latest=latest.lstrip("vV"), notes=(rel.get("body") or "")[:2000],
+                              available=bool(latest) and _ver(latest) > _ver(VERSION) and not skipped,
+                              checked_at=time.time())
         except urllib.error.HTTPError as e:
+            self._release = None
+            self.state["available"] = False
+            self.state["checked_at"] = time.time()
             self.state["error"] = "Noch kein Release veröffentlicht." if e.code == 404 else f"GitHub-Fehler {e.code}"
         except Exception as e:  # offline etc.
+            self._release = None
+            self.state["available"] = False
+            self.state["checked_at"] = time.time()
             self.state["error"] = f"Update-Prüfung fehlgeschlagen: {e}"
         finally:
             self.state["checking"] = False
         return self.state
 
     def install(self):
+        if is_frozen():
+            self.state.update(installing=False, available=False,
+                              error="Automatische Updates sind in der Standalone-Version deaktiviert.")
+            return self.state
+        if _is_upstream_repo(REPO):
+            self.state.update(installing=False, available=False, error="Upstream-Updates deaktiviert.")
+            return self.state
         if self.state["installing"]:
             return self.state
         if not self.state["available"] or not self._release:
             self.check()
-            if not self.state["available"]:
+            if not self.state["available"] or not self._release:
                 return self.state
         self.state.update(installing=True, error="")
         threading.Thread(target=self._install, daemon=True, name="update-install").start()
@@ -75,18 +110,27 @@ class Updater:
 
     # ------------------------------------------------------------------ internals
     def _loop(self):
+        if is_frozen():
+            return
         time.sleep(20)
         while True:
-            self.check()
-            if self.state["available"] and self.store.settings.get("auto_update", True):
-                log.info("auto-installing update %s", self.state["latest"])
-                self.install()
-                return
+            if not is_frozen() and not _is_upstream_repo(REPO) and self.store.settings.get("auto_update", False):
+                self.check()
+                if self.state["available"] and self.store.settings.get("auto_update", False):
+                    log.info("auto-installing update %s", self.state["latest"])
+                    self.install()
+                    return
             time.sleep(self.CHECK_EVERY_S)
 
     def _install(self):
+        if is_frozen() or _is_upstream_repo(REPO):
+            self.state["installing"] = False
+            return
+        tmp = None
         try:
-            url = self._release["zipball_url"]
+            url = (self._release or {}).get("zipball_url") or ""
+            if not url.startswith("https://") or "tn082k6/" in url.lower():
+                raise RuntimeError("Ungültige Release-URL")
             tmp = Path(tempfile.mkdtemp(prefix="prisma-update-"))
             zpath = tmp / "release.zip"
             req = urllib.request.Request(url, headers=UA)
@@ -121,12 +165,14 @@ class Updater:
                 py = Path(sys.executable).with_name("python.exe")
                 subprocess.run([str(py), "-m", "pip", "install", "-q", "-r", str(self.app_dir / "requirements.txt")],
                                creationflags=0x08000000, timeout=600)
-            shutil.rmtree(tmp, ignore_errors=True)
             log.info("update installed, restarting")
             self.restart()
         except Exception as e:
             log.exception("update failed")
             self.state.update(installing=False, error=f"Update fehlgeschlagen: {e}")
+        finally:
+            if tmp is not None:
+                shutil.rmtree(tmp, ignore_errors=True)
 
     def restart(self):
         vbs = self.app_dir / "Prisma.vbs"

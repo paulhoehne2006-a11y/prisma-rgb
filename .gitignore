@@ -3,3 +3,14 @@ __pycache__/
 .venv/
 venv/
 *.log
+.pytest_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+*.tmp
+node_modules/
+playwright-report/
+test-results/
+.playwright/

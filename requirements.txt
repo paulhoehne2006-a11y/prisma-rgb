@@ -4,4 +4,12 @@ numpy
 psutil
 pystray
 pillow
-pyaudiowpatch
+pyaudiowpatch; sys_platform == "win32"
+dxcam; sys_platform == "win32"
+mss
+nvidia-ml-py
+winrt-Windows.Media.Control; sys_platform == "win32"
+winrt-Windows.Storage.Streams; sys_platform == "win32"
+websockets
+pyinstaller
+pytest

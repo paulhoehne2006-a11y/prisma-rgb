@@ -1,0 +1,13 @@
+{
+  "name": "prisma-rgb-e2e",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Opaque-box Playwright E2E suite for prisma-rgb",
+  "scripts": {
+    "test:e2e": "playwright test",
+    "test:e2e:baseline": "playwright test --grep @baseline"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.1"
+  }
+}

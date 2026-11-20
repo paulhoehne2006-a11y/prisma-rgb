@@ -3,6 +3,8 @@
   python app.py              native window (+ tray icon)
   python app.py --web        headless, prints a browser URL (development)
   python app.py --minimized  start hidden in the tray
+  --port=N                   fixed UI port (default: random)
+  --url-file=PATH            also write the UI URL to PATH (used by the build smoke test)
 """
 import logging
 import os
@@ -11,14 +13,18 @@ import threading
 import time
 from pathlib import Path
 
-APP_DIR = Path(__file__).resolve().parent
+FROZEN = bool(getattr(sys, "frozen", False))
+# PyInstaller: bundled files (ui/) live in sys._MEIPASS; from source next to this file
+APP_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 sys.path.insert(0, str(APP_DIR))
 
 from core.store import Store, DATA_DIR  # noqa: E402
 from core.devices import Backend  # noqa: E402
-from core.sensors import SystemSensor, AudioSensor  # noqa: E402
+from core.sensors import SystemSensor, AudioSensor, GpuSensor, MediaSensor  # noqa: E402
 from core.engine import Engine  # noqa: E402
-from core.api import Api, serve  # noqa: E402
+from core.api import Api, serve, serve_ws  # noqa: E402
+from core.ambilight import Ambilight  # noqa: E402
+from core.automation import Automation  # noqa: E402
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 logging.basicConfig(filename=str(DATA_DIR / "prisma.log"), level=logging.INFO,
@@ -127,17 +133,35 @@ def main():
     store = Store()
     backend = Backend(store)
     system, audio = SystemSensor(), AudioSensor()
-    engine = Engine(store, backend, system, audio)
-    api = Api(store, backend, engine, audio, APP_DIR)
+    audio.set_device(store.settings.get("audio_device"))
+    gpu, media = GpuSensor(), MediaSensor()
+    ambilight = Ambilight(store)
+    engine = Engine(store, backend, system, audio, start=False)
+    engine.ambilight, engine.gpu, engine.media = ambilight, gpu, media
+    api = Api(store, backend, engine, audio, APP_DIR, ambilight=ambilight, gpu=gpu, media=media)
+    api.automation = Automation(store, engine, api)
+    engine.start()
     from core.updater import Updater
     api.updater = Updater(store, APP_DIR)
     port_arg = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--port=")), "0")
     port, token = serve(api, APP_DIR / "ui", int(port_arg))
+    try:
+        api.ws_port = serve_ws(api, token)
+    except Exception as e:  # UI falls back to HTTP polling
+        log.warning("WebSocket server failed: %s", e)
     url = f"http://127.0.0.1:{port}/?token={token}"
     log.info("UI at %s", url.split("?")[0])
 
+    url_file = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--url-file=")), "")
+    if url_file:
+        try:
+            Path(url_file).write_text(url, "utf-8")
+        except OSError as e:
+            log.warning("url file: %s", e)
+
     if web:
-        print(url, flush=True)
+        if sys.stdout is not None:  # windowed (frozen) builds have no console
+            print(url, flush=True)
         try:
             while True:
                 time.sleep(3600)

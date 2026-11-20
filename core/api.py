@@ -2,6 +2,7 @@
 import copy
 import json
 import logging
+import math
 import mimetypes
 import os
 import secrets
@@ -10,7 +11,9 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .color import PALETTES
+import numpy as np
+
+from .color import PALETTES, palette_colors
 from .effects import effect_catalog, defaults, EFFECTS
 from .store import new_id
 from .version import VERSION
@@ -29,11 +32,34 @@ CONFLICTS = {
 STARTUP_LNK = Path(os.environ.get("APPDATA", "")) / "Microsoft/Windows/Start Menu/Programs/Startup/Prisma.lnk"
 
 
+class ApiError(ValueError):
+    """Invalid input from the UI/client; answered with HTTP 400 instead of 500."""
+
+
+def _rect(r):
+    """Clamp a canvas rect {x, y, w, h, rotation} into the unit square."""
+    def f(k, d):
+        try:
+            v = float(r.get(k, d))
+            return v if math.isfinite(v) else d
+        except (TypeError, ValueError, AttributeError):
+            return d
+    w = max(0.02, min(1.0, f("w", 0.2)))
+    h = max(0.02, min(1.0, f("h", 0.2)))
+    x = max(0.0, min(1.0 - w, f("x", 0.0)))
+    y = max(0.0, min(1.0 - h, f("y", 0.0)))
+    rot = f("rotation", 0.0) % 360.0
+    return {"x": round(x, 4), "y": round(y, 4), "w": round(w, 4), "h": round(h, 4), "rotation": round(rot, 2)}
+
+
 class Api:
-    def __init__(self, store, backend, engine, audio, app_dir):
+    def __init__(self, store, backend, engine, audio, app_dir, ambilight=None, automation=None, gpu=None, media=None):
         self.store, self.backend, self.engine, self.audio = store, backend, engine, audio
+        self.ambilight, self.automation, self.gpu, self.media = ambilight, automation, gpu, media
         self.app_dir = Path(app_dir)
         self.window = None
+        self.ws_port = None
+        self._ws_cache = (-1, "")
 
     # ---------------------------------------------------------------- read
     def state(self):
@@ -42,6 +68,7 @@ class Api:
         for d in self.backend.devices:
             dd = d.to_dict()
             dd["cfg"] = st.device_cfg(d)
+            dd["xy"] = self._led_xy(d, dd["cfg"])
             devs.append(dd)
         return {
             "settings": st.settings,
@@ -50,13 +77,32 @@ class Api:
             "schedule": st.schedule,
             "devices": devs,
             "effects": effect_catalog(),
-            "palettes": {k: {"name": v[0], "colors": v[1]} for k, v in PALETTES.items()},
+            "palettes": {k: {"name": v[0], "colors": palette_colors(k)} for k, v in PALETTES.items()},
             "backend": {"demo": self.backend.demo, "status": self.backend.status, "version": self.backend.version},
             "audio": {"available": self.audio.available, "error": self.audio.error},
             "autostart": STARTUP_LNK.exists(),
             "version": VERSION,
             "update": self.updater.state if getattr(self, "updater", None) else None,
+            "ws_port": self.ws_port,
+            "ambilight": self.ambilight_status(),
+            "audio_devices": self.audio_devices(),
+            "gpu": self.gpu_status(),
+            "media": self.media_status(),
+            "backends": self.backend_list(),
+            "automation": self.automation_status(),
         }
+
+    def _led_xy(self, dev, cfg):
+        """Canvas positions (0..1) of every LED of a device, as used by the render engine."""
+        from .engine import Runtime, Group
+        try:
+            g = Group()
+            g.members = [(dev, z, 0, cfg["zones"][str(z.index)]) for z in dev.zones]
+            Runtime._geometry(g, [cfg.get("canvas")] * len(dev.zones))
+            return [[round(float(a), 4), round(float(b), 4)] for a, b in zip(g.x, g.y)]
+        except Exception as e:
+            log.debug("led_xy %s: %s", dev.key, e)
+            return []
 
     # ---------------------------------------------------------------- updates
     def update_check(self):
@@ -67,19 +113,132 @@ class Api:
 
     def frame(self):
         prev = self.engine.preview
+        bands = np.nan_to_num(np.asarray(self.audio.bands, dtype=np.float32)).clip(0, None)
+        if bands.shape[0] != 16:
+            bands = np.resize(bands, 16)
+        gpu = self.gpu.status() if self.gpu else {"util": 0.0, "temp_c": None}
+        level = float(self.audio.level)
+        auto = self.automation
         return {
             "fps": round(self.engine.fps_real, 1),
             "ms": round(self.engine.frame_ms, 2),
-            "power": self.store.settings.get("power", True),
+            "power": bool(self.store.settings.get("power", True)),
             "demo": self.backend.demo,
             "status": self.backend.status,
             "dv": self.backend.version,
             "scene": self.store.settings.get("active_scene"),
             "master": self.store.settings.get("master", 100),
             "cpu": round(self.engine.system.cpu, 3),
-            "level": round(float(self.audio.level), 3),
+            "gpu": round(float(gpu["util"]), 1),
+            "gpu_temp": gpu["temp_c"],
+            "media": self.media_status(),
+            "level": round(level if math.isfinite(level) else 0.0, 3),
+            "bands": [round(float(b), 3) for b in bands],
+            "beat": bool(getattr(self.engine, "last_beat", False)),
+            "ambilight": self.ambilight.frame_info() if self.ambilight else {"enabled": False},
+            "active_app": auto.active_app if auto else None,
+            "locked": bool(auto.locked) if auto else False,
+            "auto": auto.reason if auto else None,
             "devices": {k: (v.tobytes().hex() if v is not None else None) for k, v in prev.items()},
         }
+
+    def ws_payload(self):
+        seq = self.engine.frame_seq
+        cached = self._ws_cache
+        if cached[0] != seq:
+            cached = (seq, json.dumps(self.frame(), ensure_ascii=False))
+            self._ws_cache = cached
+        return cached[1]
+
+    # ---------------------------------------------------------------- 2D canvas
+    def set_device_layout(self, key, rect):
+        d = self.backend.get(key)
+        if not d or not isinstance(rect, dict):
+            return False
+        cfg = self.store.device_cfg(d)
+        cfg["canvas"] = _rect(rect)
+        self.store.save()
+        self.engine.invalidate()
+        return {"canvas": cfg["canvas"], "xy": self._led_xy(d, cfg)}
+
+    # ---------------------------------------------------------------- ambilight
+    def ambilight_status(self):
+        if not self.ambilight:
+            return {**self.store.settings.get("ambilight", {}), "available": False, "active": False}
+        return self.ambilight.status()
+
+    def set_ambilight(self, patch):
+        if not self.ambilight:
+            return self.ambilight_status()
+        st = self.ambilight.configure(patch if isinstance(patch, dict) else {})
+        self.engine.invalidate()
+        return st
+
+    # ---------------------------------------------------------------- sensors
+    def audio_devices(self):
+        return self.audio.devices() if hasattr(self.audio, "devices") else []
+
+    def set_audio_device(self, dev_id=None):
+        known = {d["id"] for d in self.audio_devices()}
+        val = None if dev_id in (None, "", "default") else str(dev_id)
+        self.store.settings["audio_device"] = val
+        self.store.save()
+        if hasattr(self.audio, "set_device"):
+            # unknown/unplugged ids are remembered but capture falls back to the default output
+            self.audio.set_device(val if (val in known or not known) else None)
+        return val
+
+    def audio_viz(self):
+        if hasattr(self.audio, "keep_alive"):
+            self.audio.keep_alive(3.0)
+            self.audio.want(True)
+        return True
+
+    def gpu_status(self):
+        if not self.gpu:
+            return {"available": False, "util": 0.0, "temp_c": None, "name": None, "source": "nicht verfügbar"}
+        return self.gpu.status()
+
+    def media_status(self):
+        if not self.media:
+            return {"available": False, "title": "", "artist": "", "status": "none", "colors": []}
+        return self.media.state()
+
+    # ---------------------------------------------------------------- automation
+    def automation_status(self):
+        if not self.automation:
+            return {"enabled": False, "active_app": None, "locked": False, "idle_s": 0.0, "reason": None, "hotkeys": []}
+        return self.automation.status()
+
+    def set_automation(self, patch):
+        if not self.automation:
+            return None
+        return self.automation.configure(patch if isinstance(patch, dict) else {})
+
+    def trigger_hotkey(self, hid):
+        return bool(self.automation and self.automation.trigger_hotkey(str(hid)))
+
+    # ---------------------------------------------------------------- LAN backends
+    def backend_list(self):
+        return self.backend.lan_list() if hasattr(self.backend, "lan_list") else []
+
+    def backend_add(self, kind, cfg=None):
+        try:
+            res = self.backend.lan_add(str(kind), cfg if isinstance(cfg, dict) else {})
+        except ValueError as e:
+            raise ApiError(str(e))
+        self.engine.invalidate()
+        return res
+
+    def backend_remove(self, bid):
+        ok = self.backend.lan_remove(str(bid))
+        self.engine.invalidate()
+        return ok
+
+    def backend_discover(self, kind=None):
+        from .backends import discover
+        known = {(b["kind"], b["host"]) for b in self.backend_list()}
+        return [d for d in discover(kind or None) if (d["kind"], d["host"]) not in known]
 
     # ---------------------------------------------------------------- scenes
     def set_scene(self, sid):
@@ -142,7 +301,16 @@ class Api:
 
     # ---------------------------------------------------------------- settings
     def set_settings(self, patch):
+        if not isinstance(patch, dict):
+            raise ApiError("Ungültige Einstellungen")
+        patch = {k: v for k, v in patch.items() if k not in ("ambilight", "automation", "backends")}
         self.store.settings.update(patch)
+        from .store import _merge_settings
+        merged = _merge_settings(self.store.settings)
+        for k in ("audio_gain", "master", "audio_device"):
+            self.store.settings[k] = merged[k]
+        if "audio_device" in patch:
+            self.set_audio_device(patch["audio_device"])
         self.store.save()
         if any(k in patch for k in ("openrgb_host", "openrgb_port")):
             threading.Thread(target=self.backend.reconnect, daemon=True).start()
@@ -156,9 +324,17 @@ class Api:
     # ---------------------------------------------------------------- devices
     def set_device(self, key, patch):
         d = self.backend.get(key)
-        if not d:
+        if not d or not isinstance(patch, dict):
             return False
         cfg = self.store.device_cfg(d)
+        patch = dict(patch)
+        if "canvas" in patch:
+            patch["canvas"] = _rect(patch["canvas"])
+        if "max_fps" in patch:
+            try:
+                patch["max_fps"] = max(0, min(240, int(float(patch["max_fps"] or 0))))
+            except (TypeError, ValueError):
+                patch["max_fps"] = 0
         cfg.update({k: v for k, v in patch.items() if k != "zones"})
         self.store.save()
         self.engine.invalidate()
@@ -232,9 +408,19 @@ class Api:
 
     # ---------------------------------------------------------------- schedule
     def set_schedule(self, entries):
-        self.store.schedule = entries
+        if not isinstance(entries, list):
+            raise ApiError("Zeitplan muss eine Liste sein")
+        clean = []
+        for e in entries:
+            if isinstance(e, dict):
+                e = dict(e)
+                e.setdefault("trigger_type", "time")
+                e.setdefault("enabled", True)
+                clean.append(e)
+        self.store.schedule = clean
         self.store.save()
-        return entries
+        self.engine.reset_schedule()
+        return clean
 
     # ---------------------------------------------------------------- OpenRGB
     def openrgb_reconnect(self):
@@ -299,10 +485,17 @@ class Api:
 
     def set_autostart(self, on):
         if on:
-            target = self.app_dir / "Prisma.vbs"
-            ps = (f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{STARTUP_LNK}');"
-                  f"$s.TargetPath='wscript.exe';$s.Arguments='\"{target}\" --minimized';"
-                  f"$s.WorkingDirectory='{self.app_dir}';$s.IconLocation='{self.app_dir / 'ui' / 'prisma.ico'}';$s.Save()")
+            import sys
+            if getattr(sys, "frozen", False):  # installed build: start Prisma.exe directly
+                exe = Path(sys.executable)
+                ps = (f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{STARTUP_LNK}');"
+                      f"$s.TargetPath='{exe}';$s.Arguments='--minimized';"
+                      f"$s.WorkingDirectory='{exe.parent}';$s.IconLocation='{exe}';$s.Save()")
+            else:
+                target = self.app_dir / "Prisma.vbs"
+                ps = (f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{STARTUP_LNK}');"
+                      f"$s.TargetPath='wscript.exe';$s.Arguments='\"{target}\" --minimized';"
+                      f"$s.WorkingDirectory='{self.app_dir}';$s.IconLocation='{self.app_dir / 'ui' / 'prisma.ico'}';$s.Save()")
             subprocess.run(["powershell", "-NoProfile", "-Command", ps], creationflags=0x08000000)
         elif STARTUP_LNK.exists():
             STARTUP_LNK.unlink()
@@ -376,8 +569,12 @@ def serve(api, ui_dir, port=0):
             ln = int(self.headers.get("Content-Length", 0))
             try:
                 args = json.loads(self.rfile.read(ln) or b"[]")
+                if not isinstance(args, list):
+                    args = [args]
                 res = getattr(api, name)(*args)
                 self._send(200, json.dumps({"ok": True, "result": res}, ensure_ascii=False).encode("utf-8"))
+            except (ApiError, TypeError, json.JSONDecodeError) as e:
+                self._send(400, json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8"))
             except Exception as e:
                 log.exception("api %s", name)
                 self._send(500, json.dumps({"ok": False, "error": str(e)}).encode("utf-8"))
@@ -386,3 +583,46 @@ def serve(api, ui_dir, port=0):
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True, name="http").start()
     return srv.server_address[1], token
+
+
+def serve_ws(api, token, port=0):
+    """WebSocket push of live frames (replaces /api/frame polling). Token via ?token=... query."""
+    import time as _t
+    from http import HTTPStatus
+    from urllib.parse import urlparse, parse_qs
+    from websockets.sync.server import serve as ws_serve
+    from websockets.exceptions import ConnectionClosed
+
+    def check(connection, request):
+        q = parse_qs(urlparse(request.path).query)
+        if (q.get("token") or [""])[0] != token:
+            return connection.respond(HTTPStatus.FORBIDDEN, "forbidden\n")
+        return None
+
+    def handler(ws):
+        eng = api.engine
+        last_seq, last_t = -1, 0.0
+        try:
+            while True:
+                with eng.frame_cv:
+                    if eng.frame_seq == last_seq:
+                        eng.frame_cv.wait(timeout=0.5)
+                seq = eng.frame_seq
+                now = _t.monotonic()
+                if seq != last_seq and now - last_t >= 1 / 65:
+                    ws.send(api.ws_payload())
+                    last_seq, last_t = seq, now
+                try:  # client messages: "viz" keeps audio capture alive for the visualizer
+                    msg = ws.recv(timeout=0)
+                    if msg and "viz" in msg:
+                        api.audio_viz()
+                except TimeoutError:
+                    pass
+        except ConnectionClosed:
+            return
+        except Exception as e:
+            log.debug("ws client dropped: %s", e)
+
+    srv = ws_serve(handler, "127.0.0.1", port, process_request=check, compression=None, max_size=2 ** 16)
+    threading.Thread(target=srv.serve_forever, daemon=True, name="ws").start()
+    return srv.socket.getsockname()[1]

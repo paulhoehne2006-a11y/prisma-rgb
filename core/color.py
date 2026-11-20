@@ -24,11 +24,23 @@ PALETTES = {
     "matrix":    ("Matrix", ["#000000", "#003000", "#00a020", "#40ff60", "#d0ffd0"]),
     "police":    ("Blaulicht", ["#ff0000", "#0030ff"]),
     "heat":      ("Auslastung", ["#00ff40", "#a0ff00", "#ffd000", "#ff6000", "#ff0000"]),
+    "media":     ("Now Playing (Cover)", ["#7c4dff", "#ff2bd6", "#00d0ff"]),
 }
+
+# colours of the current album cover, updated in place by sensors.MediaSensor
+MEDIA_COLORS = []
+MEDIA_FALLBACK = PALETTES["media"][1]
+
+
+def palette_colors(pid):
+    """Hex colours of a palette id; 'media' follows the album cover of the current track."""
+    if pid == "media":
+        return list(MEDIA_COLORS) or list(MEDIA_FALLBACK)
+    return list(PALETTES.get(pid, PALETTES["rainbow"])[1])
 
 
 def hex_to_rgb(h):
-    h = h.lstrip("#")
+    h = str(h or "#000000").strip().lstrip("#")
     if len(h) == 3:
         h = "".join(c * 2 for c in h)
     return np.array([int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4)], dtype=np.float32)
@@ -42,7 +54,7 @@ def rgb_to_hex(c):
 def resolve_palette(value):
     """value may be a palette id or a list of hex colours."""
     if isinstance(value, str):
-        value = PALETTES.get(value, PALETTES["rainbow"])[1]
+        value = palette_colors(value)
     if not value:
         value = ["#ffffff"]
     return np.stack([hex_to_rgb(c) for c in value])

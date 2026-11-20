@@ -36,9 +36,18 @@ def P_bool(key, label, default):
     return {"key": key, "label": label, "type": "bool", "default": default}
 
 
+FLOW_OPTIONS = [
+    ("chain", "Entlang der Kette"),
+    ("fan", "Pro Lüfter kreisen"),
+    ("x", "Horizontal (2D)"),
+    ("y", "Vertikal (2D)"),
+    ("diag", "Diagonal (2D)"),
+    ("radial", "Radial (2D)"),
+]
+
 COMMON_MOVING = [
     P_range("speed", "Geschwindigkeit", 50, 1, 100, unit="%"),
-    P_select("flow", "Bewegung", "chain", [("chain", "Entlang der Kette"), ("fan", "Pro Lüfter kreisen")]),
+    P_select("flow", "Bewegung", "chain", FLOW_OPTIONS),
     P_bool("reverse", "Richtung umkehren", False),
 ]
 COMMON_ALL = [P_range("brightness", "Helligkeit", 100, 0, 100, unit="%")]
@@ -61,11 +70,53 @@ def effect_catalog():
     return [{k: v for k, v in e.items() if k != "fn"} for e in EFFECTS.values()]
 
 
-class Ctx:
-    __slots__ = ("t", "rt", "dt", "n", "idx", "pos", "angle", "fan", "fans", "u", "p", "state", "audio", "sys", "rng")
+class _ColProxy(np.ndarray):
+    """Hybrid ndarray/callable so c.col works both as matrix column indices and legacy c.col(key)."""
 
-    def col(self, key):
-        return hex_to_rgb(self.p.get(key, "#ffffff"))
+    def __new__(cls, arr, ctx):
+        obj = np.asarray(arr, dtype=np.int32).view(cls)
+        obj._ctx = ctx
+        return obj
+
+    def __array_finalize__(self, obj):
+        if obj is None:
+            return
+        self._ctx = getattr(obj, "_ctx", None)
+
+    def __call__(self, key):
+        return hex_to_rgb(self._ctx.p.get(key, "#ffffff"))
+
+
+class Ctx:
+    __slots__ = (
+        "t", "rt", "dt", "n", "idx", "pos", "angle", "fan", "fans", "u",
+        "x", "y", "row", "_col", "rows", "cols", "alpha", "paint",
+        "p", "state", "audio", "sys", "rng",
+        "ambilight", "media", "gpu",
+    )
+
+    def __init__(self):
+        self.x = None
+        self.y = None
+        self.row = None
+        self._col = None
+        self.rows = 0
+        self.cols = 0
+        self.alpha = None
+        self.paint = None
+        self.ambilight = None
+        self.media = None
+        self.gpu = None
+
+    @property
+    def col(self):
+        if self._col is None:
+            return _ColProxy(np.zeros(0, dtype=np.int32), self)
+        return self._col
+
+    @col.setter
+    def col(self, val):
+        self._col = None if val is None else _ColProxy(val, self)
 
     def pal(self, key="palette"):
         return resolve_palette(self.p.get(key, "rainbow"))
@@ -94,7 +145,9 @@ def fx_white(c):
 @effect("gradient", "Verlauf", "Grundlagen", "blend",
         [P_palette("palette", "Palette", "synthwave"), P_range("scale", "Wiederholungen", 1, 0.25, 4, 0.25),
          P_range("offset", "Verschiebung", 0, 0, 100, unit="%"), P_select("flow", "Verlauf über", "chain",
-         [("chain", "Ganze Kette"), ("fan", "Jeden Lüfter")]), P_bool("mirror", "Spiegeln", False)], moving=False,
+         [("chain", "Ganze Kette"), ("fan", "Jeden Lüfter"), ("x", "Horizontal (2D)"),
+          ("y", "Vertikal (2D)"), ("diag", "Diagonal (2D)"), ("radial", "Radial (2D)")]),
+         P_bool("mirror", "Spiegeln", False)], moving=False,
         desc="Fester Farbverlauf über alle LEDs oder jeden Lüfter.")
 def fx_gradient(c):
     x = c.u * c.p["scale"] + c.p["offset"] / 100.0
@@ -102,6 +155,30 @@ def fx_gradient(c):
         x = 1 - np.abs((x % 1.0) * 2 - 1)
         return sample(c.pal(), x, wrap=False)
     return sample(c.pal(), x)
+
+
+@effect("paint", "Per-LED Malen", "Grundlagen", "brush",
+        [P_color("bg", "Hintergrund", "#000000"), P_bool("transparent", "Unbemalt transparent", True)],
+        moving=False, desc="Individuelle Farben pro einzelner LED.")
+def fx_paint(c):
+    transp = bool(c.p.get("transparent", True))
+    out = np.zeros((c.n, 3), np.float32) if transp else c.fill(c.col("bg"))
+    alpha = np.zeros(c.n, np.float32) if transp else np.ones(c.n, np.float32)
+    pixels = c.paint if c.paint is not None else (c.p.get("pixels") or c.p.get("paint") or ())
+    for i in range(min(c.n, len(pixels))):
+        hx = pixels[i]
+        if not isinstance(hx, str):
+            continue
+        s = hx.strip()
+        if not s or s.lower() in ("none", "transparent"):
+            continue
+        try:
+            out[i] = hex_to_rgb(s)
+            alpha[i] = 1.0
+        except Exception:
+            pass
+    c.alpha = alpha
+    return out
 
 
 @effect("breathing", "Atmen", "Grundlagen", "wind",
@@ -144,6 +221,11 @@ def fx_wave(c):
         desc="Überlagerte Sinuswellen – organisch und hypnotisch.")
 def fx_plasma(c):
     s = c.p["scale"]
+    if c.p.get("flow") in ("x", "y", "diag", "radial") and c.x is not None and c.y is not None:
+        xx = c.x * np.pi * 2 * s
+        yy = c.y * np.pi * 2 * s
+        v = np.sin(xx + c.t * 0.9) + np.sin(yy * 0.9 - c.t * 1.3) + np.sin((xx + yy) * 0.7 + c.t * 0.4)
+        return sample(c.pal(), v / 6 + 0.5 + c.t * 0.02)
     x = c.u * np.pi * 2 * s
     v = np.sin(x + c.t * 0.9) + np.sin(x * 0.6 - c.t * 1.3 + c.fan) + np.sin(x * 1.7 + c.t * 0.4)
     return sample(c.pal(), v / 6 + 0.5 + c.t * 0.02)
@@ -154,7 +236,10 @@ def fx_plasma(c):
          P_range("contrast", "Kontrast", 50, 0, 100, unit="%")],
         desc="Weiches Rauschen wie Lava, Ozean oder Nebel.")
 def fx_flow(c):
-    v = fbm(c.u * c.p["scale"] + c.fan * 3.7, c.t * 0.25, 3, seed=7)
+    if c.p.get("flow") in ("x", "y", "diag", "radial") and c.x is not None and c.y is not None:
+        v = fbm(c.x * c.p["scale"] + c.t * 0.15, c.y * c.p["scale"] + c.t * 0.15, 3, seed=7)
+    else:
+        v = fbm(c.u * c.p["scale"] + c.fan * 3.7, c.t * 0.25, 3, seed=7)
     k = 1 + c.p["contrast"] / 25
     v = np.clip((v - 0.5) * k + 0.5, 0, 1)
     return sample(c.pal(), v, wrap=False)
@@ -164,8 +249,12 @@ def fx_flow(c):
         [P_palette("palette", "Palette", "aurora"), P_range("curtain", "Vorhänge", 50, 0, 100, unit="%")],
         desc="Tanzende Lichtvorhänge am Polarhimmel.")
 def fx_aurora(c):
-    col = sample(c.pal(), noise2(c.u * 2 + c.fan * 5, c.t * 0.15, 3) * 1.4)
-    curtain = noise2(c.u * 6 - c.t * 0.4, c.t * 0.3, 11)
+    if c.p.get("flow") in ("x", "y", "diag", "radial") and c.x is not None and c.y is not None:
+        col = sample(c.pal(), noise2(c.x * 2 + c.t * 0.1, c.y * 2 + c.t * 0.12, 3) * 1.4)
+        curtain = noise2(c.x * 6 - c.t * 0.4, c.y * 3 + c.t * 0.2, 11)
+    else:
+        col = sample(c.pal(), noise2(c.u * 2 + c.fan * 5, c.t * 0.15, 3) * 1.4)
+        curtain = noise2(c.u * 6 - c.t * 0.4, c.t * 0.3, 11)
     lvl = np.clip(1 - c.p["curtain"] / 100 + curtain * (c.p["curtain"] / 50), 0, 1) ** 1.5
     return col * lvl[:, None]
 
@@ -177,19 +266,29 @@ def fx_aurora(c):
 def fx_ripple(c):
     st = c.state
     drops = st.setdefault("drops", [])
+    use_2d = c.p.get("flow") in ("x", "y", "diag", "radial") and c.x is not None and c.y is not None
     if c.rng.random() < c.dt * (0.3 + c.p["rate"] / 25):
-        drops.append([c.rng.random(), c.t, c.rng.random()])
+        if use_2d:
+            drops.append([c.rng.random(), c.rng.random(), c.t, c.rng.random()])
+        else:
+            drops.append([c.rng.random(), c.t, c.rng.random()])
     out = np.zeros((c.n, 3), np.float32)
     pal = c.pal()
     w = c.p["width"] / 400 + 0.01
     keep = []
-    for x0, t0, hue in drops:
+    for drop in drops:
+        if len(drop) == 3:
+            x0, t0, hue = drop
+            y0 = 0.5
+        else:
+            x0, y0, t0, hue = drop
         age = c.t - t0
         r = age * 0.25
         if r > 1.2:
             continue
-        keep.append([x0, t0, hue])
-        d = np.abs(np.abs(c.u - x0) - r)
+        keep.append([x0, y0, t0, hue] if len(drop) == 4 else [x0, t0, hue])
+        dist = np.hypot(c.x - x0, c.y - y0) if use_2d else np.abs(c.u - x0)
+        d = np.abs(dist - r)
         inten = np.exp(-(d / w) ** 2) * max(0.0, 1 - r / 1.2)
         out += sample(pal, np.array([hue]))[0] * inten[:, None]
     st["drops"] = keep[-24:]
@@ -546,10 +645,21 @@ def fx_music_wave(c):
 @effect("cpu", "CPU-Monitor", "Reaktiv", "cpu",
         [P_palette("palette", "Skala", "heat"), P_select("style", "Anzeige", "fill",
          [("fill", "Füllstand"), ("color", "Ganze Farbe")]), P_select("metric", "Messwert", "cpu",
-         [("cpu", "CPU-Auslastung"), ("ram", "RAM-Auslastung")])], moving=False,
+         [("cpu", "CPU-Auslastung"), ("ram", "RAM-Auslastung"), ("gpu", "GPU-Auslastung"),
+          ("gpu_temp", "GPU-Temperatur")])], moving=False,
         desc="Zeigt die Auslastung deines PCs in Farbe.")
 def fx_cpu(c):
-    v = c.sys.cpu if c.p["metric"] == "cpu" else c.sys.ram
+    m = c.p.get("metric", "cpu")
+    if m == "ram":
+        v = c.sys.ram
+    elif m == "gpu":
+        v = (float(getattr(c.gpu, "util", 0.0) or 0.0) / 100.0) if c.gpu is not None else 0.0
+    elif m == "gpu_temp":
+        t = getattr(c.gpu, "temp_c", None) if c.gpu is not None else None
+        v = 0.0 if t is None else (float(t) - 30.0) / 60.0  # 30 °C -> 0, 90 °C -> 1
+    else:
+        v = c.sys.cpu
+    v = float(np.clip(np.nan_to_num(v), 0.0, 1.0))
     pal = c.pal()
     if c.p["style"] == "color":
         return c.fill(sample(pal, np.array([v]), wrap=False)[0])
@@ -557,3 +667,40 @@ def fx_cpu(c):
     col = sample(pal, x, wrap=False)
     on = np.clip((v - x) * c.n * 0.5 + 1, 0.06, 1)
     return col * on[:, None]
+
+
+# ================================================================== SCREEN & MEDIA
+@effect("ambilight", "Ambilight", "Reaktiv", "monitor",
+        [P_select("source", "Bildbereich", "auto", [("auto", "Wie in Ambilight-Einstellung"),
+                                                    ("edge", "Bildrand"), ("full", "Ganzes Bild")]),
+         P_range("saturation", "Sättigung", 110, 0, 200, unit="%")],
+        moving=False, desc="Spiegelt die Farben deines Bildschirms auf die LEDs (Position aus dem 2D-Canvas).")
+def fx_ambilight(c):
+    a = c.ambilight
+    if a is None or not getattr(a, "enabled", False):
+        return np.zeros((c.n, 3), np.float32)
+    src = c.p.get("source", "auto")
+    out = a.sample(c.x if c.x is not None else c.pos, c.y if c.y is not None else np.full(c.n, 0.5, np.float32),
+                   None if src == "auto" else src)
+    sat = c.p.get("saturation", 100) / 100.0
+    if abs(sat - 1.0) > 1e-3:
+        gray = out.mean(axis=1, keepdims=True)
+        out = np.clip(gray + (out - gray) * sat, 0, 1)
+    return out
+
+
+@effect("now_playing", "Now Playing", "Reaktiv", "disc",
+        [P_range("scale", "Wiederholungen", 1, 0.25, 4, 0.25), P_bool("pulse", "Im Takt pulsieren", False)],
+        desc="Fließende Farben aus dem Albumcover des gerade laufenden Titels.")
+def fx_now_playing(c):
+    m = c.media
+    cols = list(getattr(m, "colors", None) or []) if m is not None else []
+    if not cols:
+        from .color import MEDIA_FALLBACK
+        cols = list(MEDIA_FALLBACK)
+    stops = np.stack([hex_to_rgb(x) for x in cols])
+    out = sample(stops, c.u * c.p.get("scale", 1) + c.t * 0.05)
+    if c.p.get("pulse") and c.audio is not None:
+        out = out * (0.35 + 0.65 * min(1.0, float(c.audio.level) * 1.5))
+    playing = getattr(m, "status", "") == "playing" if m is not None else False
+    return out if playing or not cols else out * 0.6
