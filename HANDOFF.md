@@ -17,8 +17,8 @@ npx playwright install chromium
 Prüfen:
 
 ```powershell
-.venv\Scripts\python.exe -m pytest tests/unit      # erwartet: 60 passed
-cmd /c "npx playwright test"                       # E2E, ca. 4 min
+.venv\Scripts\python.exe -m pytest tests/unit      # erwartet: 65 passed
+cmd /c "npx playwright test"                       # 104 Tests, ca. 6 min (workers: 2)
 ```
 
 ## Was fertig ist
@@ -30,48 +30,54 @@ Alle sechs Meilensteine sind implementiert:
 - Automatik und Sensoren
 - LAN-Backends: WLED, Hue (REST), Yeelight und Govee
 - Studio-UI
-- Packaging-Skripte: `build.ps1`, `packaging/`
+- Packaging-Skripte: `build.ps1`, `packaging/` (PyInstaller + Inno Setup 6)
 
-Commits: `11edf77` (Grundstock), `aaffecc` und `ec135bc` (E2E-Fixes, Stabilität).
+Commits (Stand lokal auf `main`, noch nicht gepusht nach `bc82a21`): `11edf77` (Grundstock), `aaffecc`, `ec135bc`, `271af6b`, `bc82a21` (upstream/origin Stand), `e0e5ce3` (E2E-Stabilität) und `c06cb1e` (Yeelight/OpenRGB/Startup/Audio-Save).
 
-## Teststand
+## Teststand & Verifikation
 
-- Unit-Tests: 60/60 grün.
-- E2E, letzter vollständiger Lauf: 102/104 grün. Danach wurden die Ursachen der beiden letzten Fehlschläge behoben:
-  - Szene anlegen: Das Studio zeigte kurz noch die alte Szene.
-  - Lüftervorschau: Zeichenfehler mit `NaN`-Farben.
+- **Unit-Tests:** `65/65` bestanden (`.venv\Scripts\python.exe -m pytest tests/unit`, inkl. 5 neuer Tests in `tests/unit/test_yeelight_jump.py`).
+- **Playwright E2E (Volllauf auf Stand `c06cb1e`):** `104/104` bestanden in `6.2m` (`cmd /c "npx playwright test"`, `workers: 2`, `retries: 0`).
+- **Wiederholung `F7-T2-04` (LED-Assistent):** `8/8` bestanden (`--repeat-each=8 --trace=retain-on-failure`), zusätzlich in den zwei vollständigen E2E-Läufen bestanden (`10/10` ohne Fehler).
+- **Build & Packaging:**
+  - `powershell -ExecutionPolicy Bypass -File build.ps1` erfolgreich -> `dist\Prisma\Prisma.exe` (9,1 MB), `dist\Prisma-2.0.0-win64.zip` (34,0 MB), integrierter Smoke-Test bestanden.
+  - Eigenständiger Test der gebauten `Prisma.exe`:
+    - `--web --port=0 --url-file=...`: `POST /api/state` (`version == "2.0.0"`, 5 Demo-Geräte, `ws_port > 0`, `update.frozen == True`), WebSocket-Stream (`>= 2` Frames mit `fps > 0` und gültigen Device-Hex-Strings), `prisma.log` ohne `Traceback`/`ERROR`.
+    - `--minimized`: lief 4 s stabil ohne vorzeitigen Exit und ohne `Traceback`/`ERROR` in `prisma.log`.
+  - `powershell -ExecutionPolicy Bypass -File build.ps1 -Installer -SkipTests` mit Inno Setup 6 erfolgreich -> `dist\Prisma-Setup-2.0.0.exe` (26,1 MB).
 
-  Der Abschlusslauf mit diesem Stand steht noch aus (siehe unten).
-- Bekannt: Unter fremder CPU-Last (andere Programme) können einzelne Tests in Timeouts laufen. Dann einzeln
-  wiederholen mit `npx playwright test <datei>:<zeile>`.
+## Behobene Ursachen vs. Weiterhin nur vermutet
 
-## Nachträglich behobene Ursachen
+### Belegt und behoben (nicht abschwächend, Tests unverändert)
 
-Diese Fehler wurden erst nach dem Grundstock gefunden. Die Tests wurden dafür nicht abgeschwächt.
+- PortAudio-Init in zwei Threads gleichzeitig führte zu einem nativen Absturz des ganzen Prozesses (`PA_LOCK` in `core/sensors.py`).
+- Das Studio setzte extern gewechselte Szenen zurück (API, Hotkeys, Automatik) und UI-Einstellungen überschrieben Änderungen von außen (`saveAuto` / geänderte Felder).
+- Die Audiogeräteliste in der UI hatte keine Aktualisierungs-Erkennung (`adv`-Versionierung im Frame).
+- Schreibende HTTP-API-Aufrufe warten auf den nächsten gerenderten LAN-Frame (`RENDER_MUTATIONS` / `_await_frame`, max. 250 ms; UI nutzt `X-Prisma-Sync: 0`).
+- **Yeelight Token-Bucket & Crossfade (`c06cb1e`):** `Engine.set_scene` markiert erst den tatsächlich neu gerenderten Frame mit `Backend.arm_scene_jump(True)` und unterdrückt bei `transition_ms <= 0` Restüberblendungen sowie bei `now < fade_start` negative Hermite-Extrapolation (`k = max(0.0, ...)`). `YeelightDriver` aktualisiert `self._prev` pro Frame weiter, damit langsame Animationen nicht als Drift den Burst (5.0) aufbrauchen, und behält `_scene_jump` bei Defer bis zum Senden.
+- **OpenRGB-Monkey-Patch (`c06cb1e`):** `_patch_openrgb()` läuft nicht mehr beim Import von `core/devices.py` (~520 ms Verzögerung), sondern idempotent in `Backend._try_connect()`.
+- **Audio-Geräteauswahl vor Neustart (`c06cb1e`):** `Api.set_audio_device` speichert sofort mit `self.store.save(now=True)`, damit der 0,6-s-Debounce-Timer unter Last beim Beenden (`SIGTERM`) nicht verloren geht (`E2E-F3-T1-02`).
+- **Startup-Reihenfolge (`c06cb1e`):** `app.py` startet `engine.start()` erst nach `serve()`, `serve_ws()` und UI-URL-Log und unmittelbar vor `sensors.startup_done.set()`.
+- **E2E-Ausführung (`e0e5ce3`):** `playwright.config.js` nutzt `workers: 2` gegen CPU-Sättigung auf 4-Kern-Laptops beim Parallelstart; `resolvePython()` in `tests/e2e/helpers/prisma.js` prüft `.venv\Lib\site-packages\{numpy,psutil}` direkt, cached das Ergebnis und weicht bei langsamen Timeouts nicht auf ein System-Python ohne `psutil` aus.
 
-- PortAudio-Init in zwei Threads gleichzeitig führte zu einem nativen Absturz des ganzen Prozesses. Jetzt verhindert die Sperre `PA_LOCK` in `core/sensors.py` das.
-- Das Studio setzte extern gewechselte Szenen zurück. Das betraf API, Hotkeys und Automatik.
-- Die Automatik-UI überschrieb Änderungen von außen. Jetzt sendet sie nur geänderte Felder, sofort und in Reihenfolge.
-- Die Audiogeräteliste in der UI wurde nie aktualisiert. Sie hat jetzt eine Versionsnummer `adv` im Frame.
-- Schwere Sensor-Initialisierung blockierte den Start. Sie startet jetzt erst nach `startup_done`.
-- Yeelight hat ein neues Kontingent: Token-Bucket mit Burst 5 und 1 Befehl/s. Ein Szenenwechsel geht sofort raus, Animationen laufen mit 1 Hz.
-- Schreibende HTTP-API-Aufrufe kehren erst zurück, wenn der neue Frame gerendert und an die LAN-Geräte gesendet ist (read-your-writes, max. 250 ms). Die eigene UI schickt `X-Prisma-Sync: 0` und verzichtet darauf.
+### Weiterhin nur vermutet / nicht reproduziert
+
+- **Einmaliger Vorlauf-Fehler `F7-T2-04` (ohne Fehlertext in alter Notiz):** In 8/8 Wiederholungen und zwei Vollläufen nicht reproduziert; **Ursache weiter ungeklärt**.
+- **Frühere `/api/conflicts`-500 & 15-s-Starthänger (Vorstand vor `bc82a21`):** Kein alter Traceback gesichert; nach Top-Level-Import von `psutil` und `startup_done` nicht mehr aufgetreten.
+- **Einmaliges 30-s-Timeout bei `BL-03`/`BL-04` im vorletzten Voll-Lauf (`task-495`):** Beim Kaltstart der ersten beiden Chromium-Tests dauerten Tab-Klicks 5–10 s (vermutlich CPU-/Chromium-Anlaufspitze), während die übrigen 100 Tests im selben Lauf bestanden und `BL-03`/`BL-04` isoliert (2× `4/4`) sowie im darauffolgenden Voll-Lauf (`104/104`) sauber durchliefen.
 
 ## Geänderte Specs (nur echte Spec-Fehler)
 
 - `tier3_combinations.spec.js`: `require('path')` fehlte.
-- `f5_backends.spec.js` (WLED UDP): Der Test nahm das *erste* passende Paket. Das konnte noch von der vorherigen Szene stammen. Jetzt nimmt er das neueste passende Paket.
-- `f1_canvas_blend_matrix.spec.js` (T1-06): Der Test wartete nach dem Neuladen der Seite nicht auf „Live“, bevor er den Server beendete. Ein abgebrochener WebSocket-Handshake wird vom Browser selbst als Konsolenfehler gemeldet.
+- `f5_backends.spec.js` (WLED UDP): Test liest jetzt das neueste statt des ersten passenden Pakets.
+- `f1_canvas_blend_matrix.spec.js` (T1-06): Warten auf „Live“-Status nach Reload vor Server-Stopp.
 
 ## Offen
 
-1. Die komplette E2E-Suite mit dem aktuellen Stand laufen lassen und eventuelle Rest-Fehler nach Ursache beheben.
-2. `build.ps1` ausführen (PyInstaller-Build plus Start-Smoke-Test, bisher **nie gelaufen**), danach
-   `build.ps1 -Installer`. Inno Setup 6 lag auf dem alten PC unter `%LOCALAPPDATA%\Programs\Inno Setup 6`.
-3. Abschlussbericht in drei Kategorien:
-   - (a) selbst geprüft
-   - (b) nur mit Mocks oder Testdaten geprüft: WLED, Hue, Yeelight und Govee über Mock-Server, GPU-Fallback
-   - (c) ungeprüft: echte Hardware, echte Hue- oder WLED-Geräte, Hue Entertainment (DTLS, nicht implementiert)
-4. Regeln aus dem Auftrag:
-   - Kein Push und kein Release ohne Rückfrage.
-   - Commits mit der Identität `paulhoehne2006-a11y`, ohne Co-Authored-By.
+1. **Hue Entertainment (DTLS)** fehlt weiterhin (Hue läuft nur über REST/CLIP).
+2. **Echte Hardware & Setup-Ausführung ungetestet:** Keine Tests mit physischen OpenRGB-/WLED-/Hue-/Yeelight-/Govee-Geräten; `Prisma-Setup-2.0.0.exe` wurde gebaut, aber nicht interaktiv installiert.
+3. **Abschlussbericht & Regeln:**
+   - (a) selbst geprüft: Unit-Tests (65/65), E2E (104/104, `F7-T2-04` 8/8), `build.ps1` + `Prisma.exe` (`--web` HTTP/WebSocket + `--minimized` Log/Laufzeit), `build.ps1 -Installer -SkipTests`.
+   - (b) nur mit Mocks/Testdaten: WLED, Hue REST, Yeelight und Govee über lokale Mock-Server; Audio-/GPU-/Media-/Ambilight-Fallbacks und Demo-Rig.
+   - (c) nicht geprüft: echte RGB-/LAN-Hardware, echte Hue-/WLED-Geräte, Hue Entertainment (DTLS), reale Installer-Installation.
+   - Lokale Commits (`e0e5ce3`, `c06cb1e` und dieser Commit) sind noch nicht gepusht — vor `git push` oder Release rückfragen.
