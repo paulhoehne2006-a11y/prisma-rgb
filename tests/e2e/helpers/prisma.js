@@ -17,23 +17,40 @@ function createTempHome(seedState = null) {
   return home;
 }
 
+let cachedPython = null;
+
 function resolvePython() {
   if (process.env.PRISMA_PYTHON && process.env.PRISMA_PYTHON.trim()) {
     return process.env.PRISMA_PYTHON.trim();
   }
+  if (cachedPython) {
+    return cachedPython;
+  }
   const venvPy = path.join(REPO_ROOT, '.venv', 'Scripts', 'python.exe');
   if (fs.existsSync(venvPy)) {
+    const sitePackages = path.join(REPO_ROOT, '.venv', 'Lib', 'site-packages');
+    if (fs.existsSync(path.join(sitePackages, 'numpy')) && fs.existsSync(path.join(sitePackages, 'psutil'))) {
+      cachedPython = venvPy;
+      return cachedPython;
+    }
     try {
-      execFileSync(venvPy, ['-c', 'import numpy'], { stdio: 'ignore', timeout: 5000 });
-      return venvPy;
-    } catch {
-      // .venv exists but lacks dependencies (e.g. numpy); fall back cleanly
+      execFileSync(venvPy, ['-c', 'import numpy, psutil'], { stdio: 'ignore', timeout: 20000 });
+      cachedPython = venvPy;
+      return cachedPython;
+    } catch (err) {
+      // Only fall back when the venv actually fails import (non-zero exit), not on a slow CPU timeout
+      if (!(err && typeof err.status === 'number' && err.status !== 0)) {
+        cachedPython = venvPy;
+        return cachedPython;
+      }
     }
   }
   if (fs.existsSync(SYS_PYTHON_314)) {
-    return SYS_PYTHON_314;
+    cachedPython = SYS_PYTHON_314;
+    return cachedPython;
   }
-  return 'python';
+  cachedPython = 'python';
+  return cachedPython;
 }
 
 function httpRequest(baseUrl, method, reqPath, body = null, headers = {}, connectionClose = true) {
@@ -108,11 +125,16 @@ async function startPrisma({ prismaHome = null, seedState = null, timeoutMs = 15
   let stderr = '';
   let exited = false;
   let exitInfo = null;
+  let stopping = false;
+  let readyDone = false;
   const openSockets = new Set();
 
   proc.on('exit', (code, signal) => {
     exited = true;
     exitInfo = { code, signal };
+    if (readyDone && !stopping) {
+      console.error(`[prisma-e2e] Prisma exited unexpectedly after startup (code=${code}, signal=${signal}, home=${home}).\nSTDERR:\n${stderr}`);
+    }
   });
 
   const ready = await new Promise((resolve, reject) => {
@@ -142,6 +164,7 @@ async function startPrisma({ prismaHome = null, seedState = null, timeoutMs = 15
       reject(new Error(`Prisma exited prematurely (${code}, ${signal}).\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`));
     });
   }).catch(async (err) => {
+    stopping = true;
     if (!exited && proc.pid) {
       try {
         proc.kill('SIGTERM');
@@ -158,6 +181,7 @@ async function startPrisma({ prismaHome = null, seedState = null, timeoutMs = 15
     }
     throw err;
   });
+  readyDone = true;
 
   const baseUrl = `http://127.0.0.1:${ready.port}`;
 
@@ -343,6 +367,7 @@ async function startPrisma({ prismaHome = null, seedState = null, timeoutMs = 15
   }
 
   async function stop({ keepHome = false } = {}) {
+    stopping = true;
     for (const ws of [...openSockets]) {
       try {
         ws.close();
