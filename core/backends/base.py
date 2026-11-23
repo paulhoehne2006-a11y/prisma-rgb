@@ -82,7 +82,7 @@ class LanDriver:
         return int(self.cfg.get("leds", 1))
 
     # called from the render thread – must never block
-    def submit(self, rgb_u8):
+    def submit(self, rgb_u8, jump=False):
         if self.closed:
             return
         if not self.threaded:

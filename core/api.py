@@ -213,7 +213,7 @@ class Api:
         known = {d["id"] for d in self.audio_devices()}
         val = None if dev_id in (None, "", "default") else str(dev_id)
         self.store.settings["audio_device"] = val
-        self.store.save()
+        self.store.save(now=True)
         if hasattr(self.audio, "set_device"):
             # unknown/unplugged ids are remembered but capture falls back to the default output
             self.audio.set_device(val if (val in known or not known) else None)

@@ -332,6 +332,7 @@ class Engine:
         self.frame_seq = 0
         self.frame_cv = threading.Condition()
         self._want_t = 0.0
+        self._scene_changed = False
         if start:
             self.start()
 
@@ -344,8 +345,12 @@ class Engine:
             if self.store.settings.get("active_scene") != sid:
                 self.store.settings["active_scene"] = sid
                 self.store.save()
-                self.prev_runtime = self.runtime
-                self.fade_start = time.perf_counter()
+                if (self.store.settings.get("transition_ms", 700) or 0) > 0:
+                    self.prev_runtime = self.runtime
+                    self.fade_start = time.perf_counter()
+                else:
+                    self.prev_runtime = None
+                self._scene_changed = True
             self.dirty = True
 
     def invalidate(self):
@@ -515,6 +520,8 @@ class Engine:
             self._schedule_tick()
             if self.dirty or self.backend.version != self.last_dev_version:
                 self._rebuild()
+            scene_changed = getattr(self, "_scene_changed", False)
+            self._scene_changed = False
             rt, prev = self.runtime, self.prev_runtime
             target = 1.0 if self.store.settings.get("power", True) and not getattr(self, "auto_off", False) else 0.0
             step = dt / 0.45
@@ -530,18 +537,21 @@ class Engine:
             devices = list(self.backend.devices)
             bufs = {d.key: np.zeros((d.led_count, 3), np.float32) for d in devices}
             self._render_runtime(rt, now - self.rt0, dt, av, bufs)
-            fade_ms = max(1, self.store.settings.get("transition_ms", 700)) / 1000.0
+            raw_fade_ms = float(self.store.settings.get("transition_ms", 700) or 0)
             if prev is not None:
-                k = (now - self.fade_start) / fade_ms
-                if k >= 1:
+                if raw_fade_ms <= 0:
                     self.prev_runtime = None
                 else:
-                    pb = {d.key: np.zeros((d.led_count, 3), np.float32) for d in devices}
-                    self._render_runtime(prev, now - self.rt0, dt, av, pb)
-                    k = k * k * (3 - 2 * k)
-                    for key in bufs:
-                        if pb[key].shape == bufs[key].shape:
-                            bufs[key] = pb[key] * (1 - k) + bufs[key] * k
+                    k = max(0.0, (now - self.fade_start) / (raw_fade_ms / 1000.0))
+                    if k >= 1.0:
+                        self.prev_runtime = None
+                    else:
+                        pb = {d.key: np.zeros((d.led_count, 3), np.float32) for d in devices}
+                        self._render_runtime(prev, now - self.rt0, dt, av, pb)
+                        k = k * k * (3 - 2 * k)
+                        for key in bufs:
+                            if pb[key].shape == bufs[key].shape:
+                                bufs[key] = pb[key] * (1 - k) + bufs[key] * k
             # motion smoothing: exponential blend with the previous frame, time-based so it is fps-independent
             sm = self.store.settings.get("smoothing", 0) / 100.0
             if sm > 0:
@@ -557,47 +567,54 @@ class Engine:
             if ident and now > ident[2]:
                 self.identify = ident = None
             preview = {}
-            for d in devices:
-                cfg = self.store.device_cfg(d)
-                ctl = cfg.get("control", "prisma")
-                disabled = not cfg.get("enabled", True)
-                if disabled:
-                    ctl = "off"
-                arr = bufs[d.key]
-                if ctl == "off":
-                    arr[:] = 0
-                if ident and ident[0] == d.key:
-                    on = float(int((now - self.rt0) * 6) % 2)
-                    if ident[1] is None:
-                        arr[:] = on
-                    else:
-                        zs = sum(z.leds for z in d.zones[:ident[1]])
-                        arr[zs:zs + d.zones[ident[1]].leds] = on
-                if ctl.startswith("hw:"):
-                    self.backend.apply_mode(d, ctl[3:])
-                    preview[d.key] = None
-                    continue
-                self.backend.apply_mode(d, "direct")
-                pr = self.probe
-                if pr and pr["key"] == d.key and pr["zone"] < len(d.zones):
-                    # LED wizard: only the probed header lights up, at full brightness
-                    arr[:] = 0
-                    zs = sum(z.leds for z in d.zones[:pr["zone"]])
-                    n = d.zones[pr["zone"]].leds
-                    if pr["mode"] == "all":
-                        arr[zs:zs + n] = float(int((now - self.rt0) * 2.5) % 2)
-                    else:
-                        k = max(0, min(int(pr["k"]), n))
-                        arr[zs:zs + k] = (0.0, 0.55, 1.0)
-                        if k < n:
-                            arr[zs + k] = (1.0, 0.0, 0.0)
-                    u8 = (np.clip(arr, 0, 1) * 255).astype(np.uint8)
+            armed_jump = scene_changed and hasattr(self.backend, "arm_scene_jump")
+            if armed_jump:
+                self.backend.arm_scene_jump(True)
+            try:
+                for d in devices:
+                    cfg = self.store.device_cfg(d)
+                    ctl = cfg.get("control", "prisma")
+                    disabled = not cfg.get("enabled", True)
+                    if disabled:
+                        ctl = "off"
+                    arr = bufs[d.key]
+                    if ctl == "off":
+                        arr[:] = 0
+                    if ident and ident[0] == d.key:
+                        on = float(int((now - self.rt0) * 6) % 2)
+                        if ident[1] is None:
+                            arr[:] = on
+                        else:
+                            zs = sum(z.leds for z in d.zones[:ident[1]])
+                            arr[zs:zs + d.zones[ident[1]].leds] = on
+                    if ctl.startswith("hw:"):
+                        self.backend.apply_mode(d, ctl[3:])
+                        preview[d.key] = None
+                        continue
+                    self.backend.apply_mode(d, "direct")
+                    pr = self.probe
+                    if pr and pr["key"] == d.key and pr["zone"] < len(d.zones):
+                        # LED wizard: only the probed header lights up, at full brightness
+                        arr[:] = 0
+                        zs = sum(z.leds for z in d.zones[:pr["zone"]])
+                        n = d.zones[pr["zone"]].leds
+                        if pr["mode"] == "all":
+                            arr[zs:zs + n] = float(int((now - self.rt0) * 2.5) % 2)
+                        else:
+                            k = max(0, min(int(pr["k"]), n))
+                            arr[zs:zs + k] = (0.0, 0.55, 1.0)
+                            if k < n:
+                                arr[zs + k] = (1.0, 0.0, 0.0)
+                        u8 = (np.clip(arr, 0, 1) * 255).astype(np.uint8)
+                        self.backend.send(d, u8)
+                        preview[d.key] = u8
+                        continue
+                    u8 = self._postprocess(arr, cfg.get("brightness", 100) / 100.0)
                     self.backend.send(d, u8)
-                    preview[d.key] = u8
-                    continue
-                u8 = self._postprocess(arr, cfg.get("brightness", 100) / 100.0)
-                self.backend.send(d, u8)
-                preview[d.key] = None if disabled else u8
+                    preview[d.key] = None if disabled else u8
+            finally:
+                if armed_jump:
+                    self.backend.arm_scene_jump(False)
             self.preview = preview
         cv = getattr(self, "frame_cv", None)
         if cv is not None:

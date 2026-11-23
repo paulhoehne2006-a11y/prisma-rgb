@@ -27,8 +27,6 @@ def _patch_openrgb():
         log.warning("patch failed: %s", e)
 
 
-_patch_openrgb()
-
 TYPE_NAMES = {0: "motherboard", 1: "dram", 2: "gpu", 3: "cooler", 4: "ledstrip", 5: "keyboard", 6: "mouse",
               7: "mousemat", 8: "headset", 9: "headset_stand", 10: "gamepad", 11: "light", 12: "speaker",
               13: "virtual", 14: "storage", 15: "case", 16: "microphone", 17: "accessory", 18: "keypad"}
@@ -201,6 +199,7 @@ class Backend:
         self._last_sent = {}
         self._last_time = {}
         self._launched = None
+        self._send_jump = False
         self._load_lan()
         if start_watch:
             threading.Thread(target=self._watch, daemon=True, name="openrgb-watch").start()
@@ -342,6 +341,7 @@ class Backend:
                     self.status = "OpenRGB wird gestartet …"
             return
         try:
+            _patch_openrgb()
             from openrgb import OpenRGBClient
             client = OpenRGBClient(s.get("openrgb_host", "127.0.0.1"), int(s.get("openrgb_port", 6742)), "Prisma")
             with self.lock:
@@ -480,6 +480,9 @@ class Backend:
             log.warning("mode %s on %s failed: %s", mode, dev.name, e)
             dev.mode_applied = mode
 
+    def arm_scene_jump(self, on):
+        self._send_jump = bool(on)
+
     def send(self, dev, rgb_u8):
         """rgb_u8: (n,3) uint8 array. Only pushes when changed."""
         if dev.driver is not None:
@@ -518,8 +521,9 @@ class Backend:
         now = time.monotonic()
         prev = self._last_sent.get(dev.key)
         last_t = self._last_time.get(dev.key, 0.0)
+        jump = getattr(self, "_send_jump", False)
         same = prev is not None and prev.shape == rgb_u8.shape and np.array_equal(prev, rgb_u8)
-        if same and now - last_t < self.KEEPALIVE_S:
+        if same and not jump and now - last_t < self.KEEPALIVE_S:
             return
         mf = self.max_fps(dev)
         if mf and now - last_t < 1.0 / mf:
@@ -527,7 +531,7 @@ class Backend:
         self._last_sent[dev.key] = rgb_u8.copy()
         self._last_time[dev.key] = now
         try:
-            drv.submit(rgb_u8)
+            drv.submit(rgb_u8, jump=jump)
         except Exception as e:  # a broken LAN device must never stop the render loop
             log.warning("LAN send %s failed: %s", dev.key, e)
 

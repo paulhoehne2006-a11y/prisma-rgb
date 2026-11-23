@@ -25,6 +25,7 @@ class YeelightDriver(LanDriver):
         self.rgb = None
         self.bright = None
         self._next_connect = 0.0
+        self._scene_jump = False
         super().__init__(cfg)
         self.rate_cap = 0.0  # handled per command below (power is urgent, colour is throttled)
         self._tokens = BURST
@@ -70,7 +71,28 @@ class YeelightDriver(LanDriver):
             return True
         return False
 
+    def submit(self, rgb_u8, jump=False):
+        if self.closed:
+            return
+        if not self.threaded:
+            if jump:
+                self._scene_jump = True
+            self._latest = None
+            self._push(rgb_u8)
+            return
+        with self._cv:
+            self._latest = rgb_u8.copy()
+            if jump:
+                self._scene_jump = True
+            self._cv.notify()
+
+    def mark_jump(self):
+        with self._cv:
+            self._scene_jump = True
+
     def _push(self, rgb_u8):
+        if self._latest is not None:
+            return False
         r, g, b = mean_color(rgb_u8)
         m = max(r, g, b)
         want_on = m > 2
@@ -79,6 +101,7 @@ class YeelightDriver(LanDriver):
             self._cmd("set_power", ["on" if want_on else "off", "sudden", 0])
             self.power = want_on
         if not want_on:
+            self._scene_jump = False
             return True
         # colour and brightness separately: the bulb renders hue at full value and dims via set_bright
         rgb = (int(r * 255 / m), int(g * 255 / m), int(b * 255 / m))
@@ -91,7 +114,8 @@ class YeelightDriver(LanDriver):
         # a jump is a sudden change from one frame to the next (scene switch, power, hotkey);
         # animations change gradually and are paced at 1 Hz so they never drain the burst
         prev, self._prev = self._prev, (rgb, bright)
-        jump = (self.rgb is None or prev is None
+        jump = (self._scene_jump
+                or self.rgb is None or prev is None
                 or max(abs(a - b) for a, b in zip(rgb, prev[0])) >= JUMP_RGB
                 or abs(bright - prev[1]) >= JUMP_BRIGHT)
         for what in pending:
@@ -109,6 +133,7 @@ class YeelightDriver(LanDriver):
             else:
                 self._cmd("set_bright", [bright, "smooth", 300])
                 self.bright = bright
+        self._scene_jump = False
         return bool(pending)
 
     def _close(self):
