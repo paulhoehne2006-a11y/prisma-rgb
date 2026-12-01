@@ -45,9 +45,12 @@ Dazu kam im Dezember 2026 der Auftrag „richtig geil“ mit den Commits `7f3de4
     - Das LAN-Formular ist beschriftet.
     - Die Automatik steht im Zwei-Spalten-Raster.
     - Der Deckkraft-Wert ragt nicht mehr aus der Studio-Karte.
-- **LED-Glow:** Hintergrund, Vorschau-Bühnen (von unten beleuchtet) und Logo nehmen die live gemessenen
-  LED-Farben an, weich überblendet. Die aktive Szene wirft ihr Licht nach unten. Ist das Licht aus, ist auch
-  der Glow aus.
+  - Funktionale Beschriftungen sind mindestens 11 px groß; vorher waren sieben Stellen 10–10,5 px groß.
+  - Design-Check (Impeccable-Hook): Die Meldungen `dark-glow` und `radial-halo` (der gewählte LED-Glow) sowie
+    `pulsing-dot` (der Live-Punkt der Echtzeit-Vorschau) sind mit Begründung in `.impeccable/config.json`
+    unterdrückt. Die Datei liegt lokal und ist nicht committet.
+- **LED-Glow:** Hintergrund und Vorschau-Bühnen (von unten beleuchtet) nehmen die live gemessenen LED-Farben
+  an, weich überblendet. Die aktive Szene wirft ihr Licht nach unten. Ist das Licht aus, ist auch der Glow aus.
 - **Hue-Kopplung per Link-Taste**
   - `Api.hue_pair` und `Api.hue_lights` (in `core/backends/hue.py`); die UI zeigt einen 30-s-Countdown und
     danach die Lampenliste, schon angelegte Lampen sind als „bereits hinzugefügt“ markiert.
