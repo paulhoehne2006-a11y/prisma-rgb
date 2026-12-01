@@ -510,7 +510,9 @@ class Engine:
             acc_t += dt
             acc_n += 1
             if self.fps_real <= 0 and dt > 0:
-                self.fps_real = 1.0 / dt  # first frames: instant estimate instead of 0
+                # first frames: instant estimate instead of 0. The very first dt is only the few
+                # microseconds since the loop started, so cap it at the target rate (was ~280000 FPS)
+                self.fps_real = min(float(fps), 1.0 / dt)
             if acc_t >= 0.5:
                 self.fps_real, acc_t, acc_n = acc_n / acc_t, 0.0, 0
             time.sleep(max(0.0, 1.0 / fps - spent))
