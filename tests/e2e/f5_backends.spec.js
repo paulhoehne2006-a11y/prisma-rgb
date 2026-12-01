@@ -557,4 +557,47 @@ test.describe('F5: Multi-Protocol LAN Backends & Demo Rig', () => {
       await wled.close();
     }
   });
+
+  test('E2E-F5-T2-07: Hue link-button pairing in the UI, light picker & live wire', async ({
+    prismaApp,
+    guardedPage,
+  }) => {
+    const hue = await createMockHueBridge({ pairing: true });
+    try {
+      await prismaApp.rpc('set_settings', deterministicSettings({ fps: 60 }));
+      await guardedPage.goto(prismaApp.url);
+      await findBackendPage(guardedPage);
+      await guardedPage.locator('[data-testid="backend-kind-select"]').selectOption('hue');
+      await guardedPage.locator('[data-testid="backend-host-input"]').fill('127.0.0.1');
+      await guardedPage.locator('[data-testid="backend-port-input"]').fill(String(hue.port));
+      await guardedPage.locator('[data-testid="backend-port-input"]').dispatchEvent('change');
+
+      // adding without pairing is refused in the UI (a real bridge would reject every command)
+      await guardedPage.locator('[data-testid="backend-add-btn"]').click();
+      expect((await prismaApp.rpc('backend_list')).length).toBe(0);
+
+      // pairing waits for the link button, then lists the bridge's lights
+      await guardedPage.locator('[data-testid="hue-pair-btn"]').click();
+      await expect(guardedPage.locator('[data-testid="hue-pair-cancel"]')).toBeVisible();
+      await expect.poll(() => hue.requests.filter((r) => r.method === 'POST').length, { timeout: 5000 }).toBeGreaterThanOrEqual(1);
+      hue.pressLink();
+      const picker = guardedPage.locator('[data-testid="hue-light-select"]');
+      await expect(picker).toBeVisible({ timeout: 6000 });
+      await expect(picker.locator('option')).toHaveText(['Mock Hue Bulb', 'Mock Hue Strip']);
+
+      await picker.selectOption('2');
+      await guardedPage.locator('[data-testid="backend-add-btn"]').click();
+      await expect.poll(async () => (await prismaApp.rpc('backend_list')).length, { timeout: 5000 }).toBe(1);
+      const [bk] = await prismaApp.rpc('backend_list');
+      expect(bk).toMatchObject({ kind: 'hue', user: hue.username, light_id: '2', name: 'Hue Mock Hue Strip' });
+
+      // the paired user drives the chosen light; the picker marks it and moves on to the next one
+      await expect.poll(() => hue.putRequests().filter((r) => r.url === `/api/${hue.username}/lights/2/state`).length, { timeout: 5000 })
+        .toBeGreaterThanOrEqual(1);
+      await expect(picker.locator('option[value="2"]')).toHaveText('Mock Hue Strip – bereits hinzugefügt');
+      await expect(picker).toHaveValue('1');
+    } finally {
+      await hue.close();
+    }
+  });
 });

@@ -440,6 +440,7 @@ function pageScenes() {
   const list = S.scenes.filter(s => (UI.cat === 'Alle' || (UI.cat === 'Favoriten' ? S.favorites.includes(s.id) : (s.category || 'Eigene') === UI.cat))
     && (!q || s.name.toLowerCase().includes(q) || (s.desc || '').toLowerCase().includes(q)));
   const cols = act ? sceneColors(act) : [];
+  const fav = act ? S.favorites.includes(act.id) : false;
   return `
   <div class="page-head"><div><h1>Szenen</h1><p>${S.scenes.length} Lichtstimmungen für alle Geräte</p></div><div class="grow"></div>
     <button class="btn" data-act="import">${icon('upload')} Importieren</button>
@@ -447,24 +448,43 @@ function pageScenes() {
   <div class="hero">
     <div class="card stage"><div class="row between"><span class="live-badge"><i></i> Live-Vorschau</span><span class="dim" style="font-size:12px">${S.devices.length} Geräte · ${S.devices.reduce((a, d) => a + d.leds, 0)} LEDs</span></div>${rigHtml(false)}</div>
     <div class="card info">${act ? `
-      <span class="tag">${esc(act.category || 'Eigene')}</span>
-      <h2>${esc(act.name)}</h2><p>${esc(act.desc || 'Eigene Szene')}</p>
+      <h2>${esc(act.name)}</h2>
+      <div class="sub">${esc(act.category || 'Eigene')} · ${act.layers.length} ${act.layers.length === 1 ? 'Ebene' : 'Ebenen'}</div>
+      <p>${esc(act.desc || 'Eigene Szene')}</p>
       <div class="palette-bar" style="background:${gradCss(cols, '90deg')};height:8px;border-radius:4px"></div>
+      <div class="layers">${act.layers.slice(0, 5).map(heroLayer).join('')}${act.layers.length > 5 ? `<div class="dim">+ ${act.layers.length - 5} weitere</div>` : ''}</div>
+      ${relatedHtml(act)}
       <div class="actions">
         <button class="btn primary" data-edit="${act.id}">${icon('edit')} Bearbeiten</button>
         <button class="btn" data-dup="${act.id}">${icon('copy')} Duplizieren</button>
-        <button class="btn icon ${S.favorites.includes(act.id) ? 'primary' : ''}" data-fav="${act.id}" title="Favorit">${icon('star')}</button>
+        <button class="btn icon fav-btn ${fav ? 'on' : ''}" data-fav="${act.id}" title="${fav ? 'Aus den Favoriten entfernen' : 'Zu den Favoriten'}" aria-pressed="${fav}">${icon('star')}</button>
       </div>` : ''}</div>
   </div>
   <div class="filters">${cats.map(c => `<button class="chip ${UI.cat === c ? 'on' : ''}" data-cat="${esc(c)}">${esc(c)}</button>`).join('')}
     <div class="grow"></div><label class="search">${icon('search')}<input id="q" placeholder="Szene suchen …" value="${esc(UI.q)}"></label></div>
   <div class="scene-grid">${list.map(sceneCard).join('')}
-    ${q ? (list.length ? '' : '<p class="dim">Keine Szene gefunden.</p>') : `<div class="scene new" data-act="new-scene"><div>${icon('plus')}Neue Szene</div></div>`}</div>`;
+    ${q ? (list.length ? '' : '<p class="dim">Keine Szene gefunden.</p>') : `<div class="scene new" data-act="new-scene" tabindex="0" role="button"><div>${icon('plus')}Neue Szene</div></div>`}</div>`;
+}
+// quick picks next to the live preview: other scenes of the same category (else favourites)
+function relatedHtml(act) {
+  const cat = act.category || 'Eigene';
+  let list = S.scenes.filter(s => s.id !== act.id && (s.category || 'Eigene') === cat), title = `Mehr aus ${cat}`;
+  if (!list.length) { list = S.scenes.filter(s => s.id !== act.id && S.favorites.includes(s.id)); title = 'Favoriten'; }
+  if (!list.length) return '';
+  return `<div class="related"><span class="lbl">${esc(title)}</span>${list.slice(0, 4).map(s =>
+    `<button class="mini" data-scene="${s.id}" title="${esc(s.name)} aktivieren"><i style="background:${gradCss(sceneColors(s), '135deg')}"></i><span>${esc(s.name)}</span></button>`).join('')}</div>`;
+}
+// one row of the scene header's layer list: what the active scene is made of
+function heroLayer(l) {
+  const ef = effect(l.effect) || { name: l.effect, icon: 'circle' };
+  const [, lbl] = targetLabel(l.target);
+  const cols = sceneColors({ layers: [l] });
+  return `<div class="${l.enabled === false ? 'off' : ''}"><span class="ic" style="background:${gradCss(cols.slice(0, 3), '135deg')}">${icon(ef.icon)}</span><b>${esc(ef.name)}</b><span>${esc(lbl)}</span></div>`;
 }
 function sceneCard(sc) {
   const cols = sceneColors(sc), on = S.settings.active_scene === sc.id, fav = S.favorites.includes(sc.id);
   const dur = 6 + (sc.id.length % 5) * 1.7;
-  return `<div class="scene ${on ? 'on' : ''}" data-scene="${sc.id}" style="--g:${gradCss([...cols, cols[0]])};--glow:${cols[0]}88;--dur:${dur}s">
+  return `<div class="scene ${on ? 'on' : ''}" data-scene="${sc.id}" tabindex="0" role="button" aria-pressed="${on}" aria-label="Szene ${esc(sc.name)}" style="--g:${gradCss([...cols, cols[0]])};--glow:${cols[0]}88;--dur:${dur}s">
     <div class="bg"></div><span class="playing"><span class="eq"><i></i><i></i><i></i></span> AKTIV</span>
     <button class="fav ${fav ? 'on' : ''}" data-fav="${sc.id}" title="Favorit">${icon('star')}</button>
     <div class="meta2"><h3>${esc(sc.name)}</h3><span>${esc(sc.category || 'Eigene')} · ${sc.layers.length} ${sc.layers.length === 1 ? 'Ebene' : 'Ebenen'}</span></div></div>`;
@@ -558,10 +578,11 @@ function layerItem(l) {
   const cols = sceneColors({ layers: [l] });
   const blend = BLENDS.find(b => b[0] === (l.blend || 'normal')) || BLENDS[0];
   const op = Math.round((l.opacity ?? 1) * 100);
+  const meta = `${lbl}${l.span === 'group' ? ' · durchgehend' : ''} · ${blend[1]}${op < 100 ? ` ${op} %` : ''}`;
   return `<div class="layer ${l.id === UI.layerId ? 'on' : ''} ${l.enabled === false ? 'disabled' : ''}" data-layer="${l.id}" data-testid="layer-item">
-    <span class="grip" title="Ziehen zum Umsortieren">⋮⋮</span>
+    <span class="grip" title="Ziehen zum Umsortieren">${icon('grip')}</span>
     <div class="ic" style="--c:${cols[0]};background:${gradCss(cols.slice(0, 3), '135deg')}">${icon(ef.icon)}</div>
-    <div class="tx"><b>${esc(ef.name)}</b><span>${esc(lbl)}${l.span === 'group' ? ' · durchgehend' : ''} · ${esc(blend[1])}${op < 100 ? ` ${op} %` : ''}</span></div>
+    <div class="tx"><b>${esc(ef.name)}</b><span title="${esc(meta)}">${esc(meta)}</span></div>
     <label class="switch" title="Ebene aktiv"><input type="checkbox" data-lyen="${l.id}" ${l.enabled !== false ? 'checked' : ''}><span></span></label></div>`;
 }
 const BLENDS = [['normal', 'Normal'], ['add', 'Addieren'], ['screen', 'Negativ multiplizieren'], ['multiply', 'Multiplizieren'], ['alpha', 'Alpha (Helligkeit)']];
@@ -1101,12 +1122,12 @@ function pageSchedule() {
     <div class="set-row auto-master"><div class="t"><b>Automatik aktiv</b><span id="autoState">${autoStateText(st)}</span></div><label class="switch"><input type="checkbox" data-auto="enabled" ${a.enabled ? 'checked' : ''}><span></span></label></div></div>
   ${a.enabled ? '' : `<div class="banner info">${icon('info')}<div class="grow"><b>Automatik ist aus</b><span>Regeln, Sperrbildschirm-, Leerlauf-Verhalten und Tastenkürzel greifen erst, wenn du sie oben einschaltest. Der Zeitplan läuft immer.</span></div></div>`}
   <div class="auto-grid">
-    <div class="card panel"><h4>${icon('eye')} Sperrbildschirm</h4>
+    <div class="card panel"><h4>${icon('lock')} Sperrbildschirm</h4>
       <div class="field"><span class="lbl">Wenn Windows gesperrt ist</span>${sel('data-testid="automation-lock-select" data-auto="lock_action"', AUTO_STATE_ACTIONS, a.lock_action || 'none')}</div>
       ${a.lock_action === 'scene' ? `<div class="field"><span class="lbl">Szene</span><select data-auto="lock_scene">${sceneOptions(a.lock_scene, true)}</select></div>` : ''}
       ${a.lock_action === 'dim' ? `<span class="hint">Dimmt auf die Leerlauf-Helligkeit (${a.idle_dim ?? 20} %).</span>` : ''}
     </div>
-    <div class="card panel"><h4>${icon('schedule')} Leerlauf</h4>
+    <div class="card panel"><h4>${icon('moon')} Leerlauf</h4>
       <div class="row"><div class="field" style="width:120px"><span class="lbl">Nach Minuten</span><input type="number" min="1" max="1440" value="${a.idle_minutes ?? 10}" data-auto="idle_minutes"></div>
         <div class="field grow"><span class="lbl">Aktion</span>${sel('data-auto="idle_action"', AUTO_STATE_ACTIONS, a.idle_action || 'none')}</div></div>
       ${['dim'].includes(a.idle_action) || a.lock_action === 'dim' ? `<div class="field"><span class="lbl">Helligkeit beim Dimmen</span><div class="range"><input type="range" min="0" max="100" value="${a.idle_dim ?? 20}" data-auto="idle_dim" style="--p:${a.idle_dim ?? 20}%"><output>${a.idle_dim ?? 20}%</output></div></div>` : ''}
@@ -1191,30 +1212,106 @@ function comboFromEvent(e) {
    =================================================================== */
 const BK_KINDS = [['wled', 'WLED'], ['hue', 'Philips Hue'], ['yeelight', 'Yeelight'], ['govee', 'Govee LAN']];
 const BK_PORTS = { wled: 21324, hue: 80, yeelight: 55443, govee: 4003 };
+const BK_HINTS = {
+  hue: 'Prisma sendet max. 10 Updates/s an die Bridge.',
+  yeelight: 'Yeelight: „LAN-Steuerung“ in der Yeelight-App aktivieren. Farben werden max. 1×/s aktualisiert (Gerätelimit).',
+  govee: 'Govee: „LAN Control“ in der Govee-Home-App aktivieren. Max. 25 Updates/s.',
+};
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function bkInput(f, ph, type = 'text', extra = '') {
+  return `<input type="${type}" data-bk="${f}" data-testid="backend-${f}-input" value="${esc(UI.bk[f] ?? '')}" placeholder="${esc(ph)}" ${extra}>`;
+}
+const bkField = (label, html, cls = '') => `<label class="field ${cls}"><span class="lbl">${label}</span>${html}</label>`;
 function backendsPanel() {
   UI.bk = UI.bk || { kind: 'wled', name: '', host: '', port: '', leds: '30', protocol: 'udp', user: '', light_id: '1' };
   const b = UI.bk, list = S.backends || [];
-  const inp = (f, ph, type = 'text', extra = '') => `<input type="${type}" data-bk="${f}" data-testid="backend-${f}-input" value="${esc(b[f] ?? '')}" placeholder="${esc(ph)}" ${extra}>`;
-  return `<div class="card panel lan"><h4>${icon('wifi')} Netzwerk-Geräte <span class="dim" style="font-weight:500;font-size:12px">WLED · Philips Hue · Yeelight · Govee</span></h4>
+  return `<div class="card panel lan"><h4>${icon('wifi')} Netzwerk-Geräte <span class="dim">WLED · Philips Hue · Yeelight · Govee</span></h4>
     <div class="lan-form">
-      <select data-testid="backend-kind-select" data-bk="kind">${BK_KINDS.map(([k, l]) => `<option value="${k}" ${b.kind === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
-      ${inp('name', 'Name (optional)')}
-      ${inp('host', 'IP-Adresse, z. B. 192.168.1.50')}
-      ${inp('port', 'Port ' + BK_PORTS[b.kind], 'number', 'min="1" max="65535"')}
-      ${b.kind === 'wled' ? inp('leds', 'LEDs', 'number', 'min="1" max="4096"') + `<select data-bk="protocol"><option value="udp" ${b.protocol !== 'ddp' ? 'selected' : ''}>UDP (DRGB/DNRGB)</option><option value="ddp" ${b.protocol === 'ddp' ? 'selected' : ''}>DDP</option></select>` : ''}
-      ${b.kind === 'hue' ? inp('user', 'API-Benutzername der Bridge') + inp('light_id', 'Licht-ID', 'text') : ''}
+      ${bkField('Typ', `<select data-testid="backend-kind-select" data-bk="kind">${BK_KINDS.map(([k, l]) => `<option value="${k}" ${b.kind === k ? 'selected' : ''}>${l}</option>`).join('')}</select>`)}
+      ${bkField(b.kind === 'hue' ? 'Bridge-IP' : 'IP-Adresse', bkInput('host', 'z. B. 192.168.1.50'), 'wide')}
+      ${bkField('Port', bkInput('port', String(BK_PORTS[b.kind]), 'number', 'min="1" max="65535"'), 'num')}
+      ${b.kind === 'wled' ? bkField('LEDs', bkInput('leds', '30', 'number', 'min="1" max="4096"'), 'num')
+        + bkField('Protokoll', `<select data-bk="protocol"><option value="udp" ${b.protocol !== 'ddp' ? 'selected' : ''}>UDP (DRGB/DNRGB)</option><option value="ddp" ${b.protocol === 'ddp' ? 'selected' : ''}>DDP</option></select>`, 'proto') : ''}
+      ${b.kind === 'hue' ? bkField('Lampe', hueLightField()) : ''}
+      ${bkField('Name', bkInput('name', 'optional'), 'wide')}
+    </div>
+    ${b.kind === 'hue' ? huePairHtml() : ''}
+    <div class="row wrap lan-actions">
       <button class="btn primary" data-testid="backend-add-btn" data-act="backend-add">${icon('plus')} Hinzufügen</button>
       <button class="btn" data-testid="backend-discover-btn" data-act="backend-discover" ${UI.discovering ? 'disabled' : ''}>${icon('search')} ${UI.discovering ? 'Suche …' : 'Im Netzwerk suchen'}</button>
+      ${BK_HINTS[b.kind] ? `<span class="hint grow">${BK_HINTS[b.kind]}</span>` : ''}
     </div>
-    ${b.kind === 'hue' ? '<span class="hint">Hue: Benutzername einmalig per Link-Taste an der Bridge erzeugen (POST /api mit devicetype). Prisma sendet max. 10 Updates/s.</span>' : ''}
-    ${b.kind === 'yeelight' ? '<span class="hint">Yeelight: „LAN-Steuerung“ in der Yeelight-App aktivieren. Farben werden max. 1×/s aktualisiert (Gerätelimit).</span>' : ''}
-    ${b.kind === 'govee' ? '<span class="hint">Govee: „LAN Control“ in der Govee-Home-App aktivieren. Max. 25 Updates/s.</span>' : ''}
     ${UI.found && UI.found.length ? `<div class="found">${UI.found.map((f, i) => `<div class="rule"><b>${esc(f.name)}</b><span class="dim">${esc(f.kind)} · ${esc(f.host)}:${f.port}</span><button class="btn sm" data-found="${i}">${icon('plus')} Übernehmen</button></div>`).join('')}</div>` : UI.found ? '<span class="hint">Keine neuen Geräte gefunden.</span>' : ''}
     <div class="rules">${list.map(x => `<div class="rule"><span class="bk-dot ${x.status === 'offline' ? 'bad' : x.status === 'deaktiviert' ? '' : 'ok'}"></span>
-        <b>${esc(x.name)}</b><span class="dim">${esc((BK_KINDS.find(k => k[0] === x.kind) || [, x.kind])[1])} · ${esc(x.host)}:${x.port}${x.kind === 'wled' ? ` · ${x.leds} LEDs · ${String(x.protocol || 'udp').toUpperCase()}` : ''}</span>
+        <b>${esc(x.name)}</b><span class="dim">${esc((BK_KINDS.find(k => k[0] === x.kind) || [, x.kind])[1])} · ${esc(x.host)}:${x.port}${x.kind === 'wled' ? ` · ${x.leds} LEDs · ${String(x.protocol || 'udp').toUpperCase()}` : ''}${x.kind === 'hue' ? ` · Lampe ${esc(x.light_id)}` : ''}</span>
         <span class="dim" title="${esc(x.error || '')}">${esc(x.status || '')}</span>
         <button class="btn icon ghost danger sm" data-testid="backend-remove-btn" data-backend-del="${esc(x.id)}" title="Entfernen">${icon('trash')}</button></div>`).join('')}</div>
   </div>`;
+}
+
+/* ------------------------------------------------------------ Philips Hue: link-button pairing */
+// UI.huePair: { until } while waiting for the link button, { error } after a failure, else null.
+// UI.hueLights: lights of the paired bridge (for the picker); UI.hueBridge: "host:port" they belong to.
+const hueAddr = () => `${String(UI.bk.host || '').trim()}:${+UI.bk.port || BK_PORTS.hue}`;
+function hueLightField() {
+  const b = UI.bk, L = UI.hueLights;
+  if (!L || !L.length || UI.hueBridge !== hueAddr()) return bkInput('light_id', 'ID, z. B. 1');
+  const used = new Set((S.backends || []).filter(x => x.kind === 'hue' && `${x.host}:${x.port}` === hueAddr()).map(x => String(x.light_id)));
+  return `<select data-bk="light_id" data-testid="hue-light-select">${L.map(l => `<option value="${esc(l.id)}" ${String(b.light_id) === l.id ? 'selected' : ''}>${esc(l.name)}${used.has(l.id) ? ' – bereits hinzugefügt' : ''}</option>`).join('')}</select>`;
+}
+function huePairHtml() {
+  const b = UI.bk, P = UI.huePair || {};
+  const lights = UI.hueBridge === hueAddr() ? UI.hueLights : null;
+  let cls = '', body, btns;
+  if (P.until) {
+    cls = 'busy';
+    body = `<b>Jetzt die Link-Taste an der Bridge drücken</b><span>Prisma wartet auf die Bridge … noch <span data-hue-left>${Math.max(0, Math.ceil((P.until - Date.now()) / 1000))}</span> s</span>`;
+    btns = `<button class="btn sm" data-testid="hue-pair-cancel" data-act="hue-pair-cancel">Abbrechen</button>`;
+  } else if (b.user) {
+    cls = 'ok';
+    body = lights ? `<b>Mit der Bridge gekoppelt</b><span>${lights.length} ${lights.length === 1 ? 'Lampe' : 'Lampen'} gefunden – oben auswählen und hinzufügen.</span>`
+      : `<b>Benutzer eingetragen</b><span>Lampen der Bridge abrufen, um eine aus der Liste zu wählen.</span>`;
+    btns = `${lights ? '' : `<button class="btn sm" data-testid="hue-lights-btn" data-act="hue-lights">${icon('refresh')} Lampen laden</button>`}
+      <button class="btn sm ghost" data-testid="hue-pair-btn" data-act="hue-pair">${icon('link')} Neu koppeln</button>`;
+  } else {
+    body = `<b>Noch nicht gekoppelt</b><span>Einmalig nötig: Prisma fragt die Bridge um Erlaubnis, du bestätigst mit ihrer Link-Taste.</span>`;
+    btns = `<button class="btn sm primary" data-testid="hue-pair-btn" data-act="hue-pair">${icon('link')} Mit Bridge koppeln</button>`;
+  }
+  return `<div class="hue-pair ${cls}" data-testid="hue-pair"><span class="bk-dot ${b.user ? 'ok' : ''}"></span><div class="t">${body}</div>${btns}</div>
+    ${P.error ? `<span class="hint err" data-testid="hue-pair-error">${esc(P.error)}</span>` : ''}
+    <details class="adv"${b.user && !lights ? ' open' : ''}><summary>Benutzernamen manuell eintragen</summary><div>${bkField('API-Benutzername', bkInput('user', 'aus der Hue-API'))}</div></details>`;
+}
+async function huePair() {
+  const b = UI.bk;
+  if (!String(b.host || '').trim()) { UI.huePair = { error: 'Bitte zuerst die IP-Adresse der Bridge eintragen.' }; return renderPage(); }
+  const run = UI.huePair = { until: Date.now() + 30000 }, addr = hueAddr();
+  renderPage();
+  while (UI.huePair === run && Date.now() < run.until) {
+    let r;
+    try { r = await api('hue_pair', b.host.trim(), +b.port || BK_PORTS.hue); }
+    catch (e) { if (UI.huePair === run) { UI.huePair = { error: e.message }; if (UI.page === 'devices') renderPage(); } return; }
+    if (UI.huePair !== run) return;  // cancelled, or the form switched to another bridge/type
+    if (r && r.user) {
+      b.user = r.user; UI.huePair = null; UI.hueBridge = addr;
+      toast('Mit der Hue-Bridge gekoppelt');
+      return hueLoadLights();
+    }
+    await sleep(1000);
+    const left = $('[data-hue-left]'); if (left) left.textContent = Math.max(0, Math.ceil((run.until - Date.now()) / 1000));
+  }
+  if (UI.huePair === run) {
+    UI.huePair = { error: 'Keine Link-Taste erkannt. Taste an der Bridge drücken und erneut koppeln.' };
+    if (UI.page === 'devices') renderPage();
+  }
+}
+async function hueLoadLights() {
+  const b = UI.bk, addr = hueAddr();
+  try {
+    const L = await api('hue_lights', b.host.trim(), +b.port || BK_PORTS.hue, b.user);
+    UI.hueLights = L; UI.hueBridge = addr; UI.huePair = null;
+    if (L.length && !L.some(l => l.id === String(b.light_id))) b.light_id = L[0].id;
+  } catch (e) { UI.hueLights = null; UI.huePair = { error: e.message }; }
+  if (UI.page === 'devices') renderPage();
 }
 async function backendAdd(cfg) {
   const kind = cfg.kind;
@@ -1228,11 +1325,21 @@ async function backendAdd(cfg) {
     if (!Number.isInteger(leds) || leds < 1 || leds > 4096) return toast('LED-Anzahl muss zwischen 1 und 4096 liegen', true);
     out.leds = leds; out.protocol = cfg.protocol === 'ddp' ? 'ddp' : 'udp';
   }
-  if (kind === 'hue') { out.user = String(cfg.user || '').trim(); out.light_id = String(cfg.light_id || '1').trim(); }
+  if (kind === 'hue') {
+    out.user = String(cfg.user || '').trim(); out.light_id = String(cfg.light_id || '1').trim();
+    if (!out.user) return toast('Erst mit der Bridge koppeln (oder den Benutzernamen manuell eintragen)', true);
+    const l = UI.hueBridge === `${host}:${port}` && (UI.hueLights || []).find(x => x.id === out.light_id);
+    if (l && !String(cfg.name || '').trim()) out.name = `Hue ${l.name}`;
+  }
   try {
     await api('backend_add', kind, out);
     toast(`${out.name} hinzugefügt`);
-    UI.bk = { ...UI.bk, name: '', host: '' };
+    if (kind === 'hue') {
+      // stay on the bridge: the next light of the same bridge is one click away
+      const used = new Set([...(S.backends || []).filter(x => x.kind === 'hue' && x.host === host && +x.port === port).map(x => String(x.light_id)), out.light_id]);
+      const next = (UI.hueLights || []).find(x => !used.has(x.id));
+      UI.bk = { ...UI.bk, name: '', light_id: next ? next.id : out.light_id };
+    } else UI.bk = { ...UI.bk, name: '', host: '' };
     await refresh(); renderPage();
   } catch (e) { toast(e.message, true); }
 }
@@ -1288,7 +1395,7 @@ function pageSettings() {
   return `
   <div class="page-head"><div><h1>Einstellungen</h1><p>Verbindung, Farbkorrektur, Leistung und Verhalten der App.</p></div></div>
   <div class="set-grid">
-    <div class="card panel"><h4>Hardware-Verbindung (OpenRGB)</h4>
+    <div class="card panel"><h4>${icon('plug')} Hardware-Verbindung (OpenRGB)</h4>
       <div class="conn ${demo ? '' : 'ok'}"><span class="big"></span><div class="grow"><b>${demo ? 'Nicht verbunden' : 'Verbunden'}</b><div class="dim" style="font-size:12px">${esc(S.backend.status)}</div></div>
         <button class="btn sm" data-act="reconnect">${icon('refresh')} Verbinden</button></div>
       <div class="field"><span class="lbl">Pfad zu OpenRGB.exe</span><div class="row"><input type="text" id="orgbPath" value="${esc(s.openrgb_path)}" placeholder="z. B. C:\\OpenRGB\\OpenRGB.exe" style="flex:1">
@@ -1301,11 +1408,11 @@ function pageSettings() {
       </div></details>
       ${demo ? `<div class="note"><b>So verbindest du deine echte Hardware:</b><ol class="steps">
         <li>OpenRGB herunterladen von <b>openrgb.org</b> (kostenlos, Open Source) und den Ordner entpacken, z. B. nach <span class="mono">C:\\OpenRGB</span>.</li>
-        <li>Oben den Pfad setzen (🔍 sucht automatisch) und „OpenRGB-Dienst starten“.</li>
+        <li>Oben den Pfad setzen (${icon('search')} sucht automatisch) und „OpenRGB-Dienst starten“.</li>
         <li><b>RGB Fusion, iCUE und Synapse beenden</b>, damit sie sich nicht mit Prisma streiten.</li>
         <li>Unter <b>Geräte</b> die LED-Anzahl deiner Lüfteranschlüsse (D_LED) einstellen.</li></ol></div>` : ''}
     </div>
-    <div class="card panel"><h4>Farbkorrektur</h4>
+    <div class="card panel"><h4>${icon('palette')} Farbkorrektur</h4>
       ${rg('gamma', 'Gamma (Kontrast dunkler Töne)', .5, 2.5, .05, '')}
       ${rg('saturation', 'Sättigung', 0, 150, 1, '%')}
       <div class="field"><span class="lbl">Weißabgleich</span>
@@ -1313,7 +1420,7 @@ function pageSettings() {
         <span class="hint">Wenn Weiß bläulich wirkt, Blau etwas senken.</span></div>
       <div class="row"><button class="btn sm ghost" data-act="reset-color">${icon('refresh')} Zurücksetzen</button></div>
     </div>
-    <div class="card panel"><h4>Leistung & Übergänge</h4>
+    <div class="card panel"><h4>${icon('gauge')} Leistung & Übergänge</h4>
       <div class="field"><span class="lbl">Bildrate</span><div class="seg">${[30, 45, 60].map(f => `<button data-fps="${f}" class="${+s.fps === f ? 'on' : ''}">${f} FPS</button>`).join('')}</div><span class="hint">60 FPS = am flüssigsten. RAM wird automatisch auf 40, Funkgeräte auf 25 FPS begrenzt.</span></div>
       ${rg('smoothing', 'Bewegungsglättung', 0, 80, 1, '%')}
       <span class="hint" id="perfInfo" style="margin-top:-8px"></span>
@@ -1323,10 +1430,10 @@ function pageSettings() {
       ${S.audio.error ? `<div class="note warn">${esc(S.audio.error)}</div>` : ''}
     </div>
     ${ambilightPanel()}
-    <div class="card panel"><h4>Updates</h4>${updatePanel()}
+    <div class="card panel"><h4>${icon('download')} Updates</h4>${updatePanel()}
       ${sw('auto_update', 'Updates automatisch installieren', 'Prisma prüft alle 6 Stunden auf GitHub und aktualisiert sich selbst. Einstellungen und Szenen bleiben erhalten.')}
     </div>
-    <div class="card panel"><h4>App-Verhalten</h4>
+    <div class="card panel"><h4>${icon('app')} App-Verhalten</h4>
       <div class="set-row"><div class="t"><b>Mit Windows starten</b><span>Prisma startet minimiert im Infobereich.</span></div><label class="switch"><input type="checkbox" data-act-autostart ${S.autostart ? 'checked' : ''}><span></span></label></div>
       ${sw('tray', 'Beim Schließen im Infobereich bleiben', 'Das Licht läuft weiter, auch wenn das Fenster zu ist.')}
       ${sw('start_minimized', 'Minimiert starten', 'Fenster beim Start nicht anzeigen.')}
@@ -1449,6 +1556,9 @@ async function action(a, t) {
     case 'paint-fill': return paintBulk(true);
     case 'paint-clear': return paintBulk(false);
     case 'backend-add': return backendAdd(UI.bk);
+    case 'hue-pair': return huePair();
+    case 'hue-pair-cancel': UI.huePair = null; return renderPage();
+    case 'hue-lights': return hueLoadLights();
     case 'backend-discover': {
       UI.discovering = true; renderPage();
       try { UI.found = await api('backend_discover', UI.bk.kind); } catch (e) { UI.found = []; toast(e.message, true); }
@@ -1531,7 +1641,14 @@ document.addEventListener('click', async e => {
     await api('backend_remove', d.backendDel).catch(err => toast(err.message, true));
     await refresh(); toast('Gerät entfernt'); return renderPage();
   }
-  if (d.found !== undefined) { const f = UI.found[+d.found]; UI.found.splice(+d.found, 1); return backendAdd({ ...UI.bk, ...f, leds: UI.bk.leds }); }
+  if (d.found !== undefined) {
+    const f = UI.found[+d.found]; UI.found.splice(+d.found, 1);
+    if (f.kind === 'hue') {
+      UI.bk = { ...UI.bk, kind: 'hue', host: f.host, port: String(f.port || ''), name: '', user: '' }; UI.huePair = null;
+      toast('Bridge übernommen – jetzt koppeln'); return renderPage();
+    }
+    return backendAdd({ ...UI.bk, ...f, leds: UI.bk.leds });
+  }
   if (d.ruleDel !== undefined) { const a = autoCfg(); a.app_rules.splice(+t.closest('[data-rule]').dataset.rule, 1); return saveAuto({}, true, 'app_rules'); }
   if (d.hkDel !== undefined) { const a = autoCfg(); a.hotkeys.splice(+t.closest('[data-hk]').dataset.hk, 1); return saveAuto({}, true, 'hotkeys'); }
 }, true);
@@ -1569,7 +1686,14 @@ document.addEventListener('change', async e => {
   }
   if (d.bk) {
     UI.bk[d.bk] = t.value;
-    if (d.bk === 'kind') { UI.bk.port = ''; UI.found = null; renderPage(); }
+    if (d.bk === 'kind') { UI.bk.port = ''; UI.found = null; UI.huePair = null; renderPage(); }
+    else if (UI.bk.kind === 'hue' && (d.bk === 'host' || d.bk === 'port' || d.bk === 'user')) {
+      // re-render only when the pairing box changes (keeps the DOM stable while the form is filled in)
+      let dirty = d.bk === 'user' || !!UI.huePair || (!!UI.hueLights && UI.hueBridge !== hueAddr());
+      if (d.bk !== 'user' && UI.bk.user && UI.hueBridge && UI.hueBridge !== hueAddr()) { UI.bk.user = ''; dirty = true; }  // paired with another bridge
+      UI.huePair = null;
+      if (dirty) renderPage();
+    }
     return;
   }
   if (d.auto) {
@@ -1592,6 +1716,10 @@ document.addEventListener('change', async e => {
 /* ------------------------------------------------------------ keyboard: undo/redo + hotkey recorder */
 document.addEventListener('keydown', e => {
   const t = e.target;
+  // scene tiles act like buttons: Enter/Space activates the focused tile
+  if ((e.key === 'Enter' || e.key === ' ') && t && t.matches && t.matches('.scene[data-scene], .scene[data-act]')) {
+    e.preventDefault(); t.click(); return;
+  }
   if (t && t.dataset && t.dataset.hkrec !== undefined) {
     if (e.key === 'Tab') return;
     e.preventDefault();

@@ -271,6 +271,22 @@ class Api:
         known = {(b["kind"], b["host"]) for b in self.backend_list()}
         return [d for d in discover(kind or None) if (d["kind"], d["host"]) not in known]
 
+    # Philips Hue link-button pairing: the UI calls hue_pair about once a second while the user
+    # presses the button on the bridge, then lists the bridge's lights with the new user
+    def hue_pair(self, host, port=80):
+        from .backends import hue
+        try:
+            return hue.pair(host, int(port or 80))
+        except (TypeError, ValueError) as e:
+            raise ApiError(str(e))
+
+    def hue_lights(self, host, port=80, user=""):
+        from .backends import hue
+        try:
+            return hue.lights(host, int(port or 80), user)
+        except (TypeError, ValueError) as e:
+            raise ApiError(str(e))
+
     # ---------------------------------------------------------------- scenes
     def set_scene(self, sid):
         self.engine.set_scene(sid)

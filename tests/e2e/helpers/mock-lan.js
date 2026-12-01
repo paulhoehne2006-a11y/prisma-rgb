@@ -125,9 +125,17 @@ function createMockWledServer() {
   });
 }
 
-function createMockHueBridge() {
+// pairing: true simulates the link-button flow (POST /api answers error 101 until pressLink()) and
+// rejects unknown users with error 1, like a real bridge; the default stays permissive
+function createMockHueBridge({ pairing = false } = {}) {
   const requests = [];
   const lightStates = new Map([['1', { on: false, xy: [0.3127, 0.329], bri: 254 }]]);
+  const username = 'mockuser0123456789abcdef';
+  let linkPressed = false;
+  const lightList = pairing
+    ? { '1': { name: 'Mock Hue Bulb', type: 'Extended color light' }, '2': { name: 'Mock Hue Strip', type: 'Color light' } }
+    : { '1': { name: 'Mock Hue Bulb' } };
+  const unauthorized = (url) => pairing && !url.startsWith(`/api/${username}/`);
 
   const server = http.createServer((req, res) => {
     const chunks = [];
@@ -144,8 +152,20 @@ function createMockHueBridge() {
       requests.push({ ts, method: req.method, url: req.url, headers: req.headers, body });
 
       res.setHeader('Content-Type', 'application/json');
+      if (pairing && req.method === 'POST' && /^\/api\/?$/.test(req.url)) {
+        res.end(JSON.stringify(linkPressed
+          ? [{ success: { username } }]
+          : [{ error: { type: 101, address: '', description: 'link button not pressed' } }]));
+        return;
+      }
+      if (/^\/api\/[^/]+\/lights/.test(req.url) && unauthorized(req.url)) {
+        res.end(JSON.stringify([{ error: { type: 1, address: '/lights', description: 'unauthorized user' } }]));
+        return;
+      }
       if (req.method === 'GET' && /^\/api\/[^/]+\/lights\/?$/.test(req.url)) {
-        res.end(JSON.stringify({ '1': { name: 'Mock Hue Bulb', state: lightStates.get('1') } }));
+        const out = {};
+        for (const [id, l] of Object.entries(lightList)) out[id] = { ...l, state: lightStates.get(id) || { on: false } };
+        res.end(JSON.stringify(out));
         return;
       }
       if (req.method === 'GET' && /^\/clip\/v2\/resource\/light/.test(req.url)) {
@@ -179,6 +199,10 @@ function createMockHueBridge() {
         host: '127.0.0.1',
         requests,
         lightStates,
+        username,
+        pressLink() {
+          linkPressed = true;
+        },
         putRequests() {
           return requests.filter((r) => r.method === 'PUT');
         },
