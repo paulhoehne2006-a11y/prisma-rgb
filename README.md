@@ -8,6 +8,8 @@ Szenen, ein Studio mit 2D-Canvas und Automatik mit.
 > Dieser Fork (2.x) basiert auf [tn082k6/prisma-rgb](https://github.com/tn082k6/prisma-rgb) 1.1.1.
 > `state.json` aus 1.1.1 wird unverändert weiterverwendet.
 
+![Prisma: Szenen mit Live-Vorschau aller Geräte](docs/img/szenen.png)
+
 ## Funktionen
 
 - **37 Szenen** in sechs Kategorien – ein Klick, weiche Überblendung
@@ -27,9 +29,19 @@ Szenen, ein Studio mit 2D-Canvas und Automatik mit.
   Now Playing aus den Windows-Mediensteuerungen inkl. Cover-Farben als Palette `media`
 - **Automatik**: Zeitplan, Szenen pro Spiel/App (Vordergrund-Prozess), Verhalten bei Sperrbildschirm
   und Leerlauf (aus, dimmen, Szene), **globale Tastenkürzel** (z. B. Strg+Alt+F9)
-- **Netzwerk-Geräte**: WLED (UDP DRGB/DNRGB oder DDP), Philips Hue (lokale REST-API, max. 10 Hz),
-  Yeelight (LAN, 1 Hz Farb-Updates), Govee LAN (max. 25 Hz); Suche im Netzwerk, Max-FPS pro Gerät
-- **Live-Vorschau per WebSocket**, Infobereich-Symbol, Autostart, automatische Updates (nur Quellinstallation)
+- **Netzwerk-Geräte**: WLED (UDP DRGB/DNRGB oder DDP), Philips Hue (lokale REST-API, Kopplung per
+  Link-Taste und Lampenauswahl in der App, max. 10 Hz), Yeelight (LAN, 1 Hz Farb-Updates), Govee LAN
+  (max. 25 Hz); Suche im Netzwerk, Max-FPS pro Gerät
+- **Live-Vorschau per WebSocket**: Hintergrund und Vorschau der Oberfläche leuchten dezent in den aktuellen
+  LED-Farben; Infobereich-Symbol, Autostart, automatische Updates (nur Quellinstallation)
+
+## Screenshots
+
+| Studio | Geräte | Automatik |
+|---|---|---|
+| ![Studio: Ebenen, 2D-Canvas und Effekte](docs/img/studio.png) | ![Geräte: Demo-Hardware und Netzwerk-Geräte](docs/img/geraete.png) | ![Automatik: Sperrbildschirm, Leerlauf, Spiele und Tastenkürzel](docs/img/automatik.png) |
+
+Aufgenommen im Demo-Modus (ohne echte Hardware); `node docs/screenshots.js` erzeugt die Bilder neu.
 
 ## Installation
 
@@ -89,6 +101,7 @@ simulieren WLED, Hue, Yeelight und Govee mit lokalen Mock-Servern (`tests/e2e/he
 | `core/updater.py` | Selbst-Update über GitHub-Releases (nicht im PyInstaller-Build) |
 | `ui/` | Oberfläche (HTML/CSS/JS) |
 | `packaging/` | PyInstaller-Spec und Inno-Setup-Skript |
+| `docs/` | Screenshots für dieses README und das Skript, das sie erzeugt |
 
 Datenordner: `%USERPROFILE%\.prisma` (überschreibbar mit der Umgebungsvariable `PRISMA_HOME`).
 
