@@ -2,13 +2,16 @@
    PRO THEME – flat charcoal hardware-suite look (overrides styles.css)
    ===================================================================== */
 body { font-size: 13.5px; }
-.ambient { opacity: .06; }
+/* room light: the backdrop takes on the live LED colours (see ambient() in app.js) */
+.ambient { opacity: .14; }
+body.off .ambient { opacity: 0; }
 .noise { display: none; }
 ::selection { background: rgba(46, 197, 255, .3); }
 
 .titlebar { background: #0c0c0e; border-bottom: 1px solid var(--line); }
 .brand { font-weight: 600; letter-spacing: .4px; }
-.brand img { filter: none; }
+.brand img { filter: drop-shadow(0 0 5px color-mix(in srgb, var(--amb1) 55%, transparent)); }
+body.off .brand img { filter: none; }
 .brand small { color: var(--dim); letter-spacing: 2px; }
 .status-pill { border-radius: 4px; background: var(--panel); }
 .status-pill .dot, .status-pill.ok .dot { box-shadow: none; }
@@ -69,7 +72,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent) !importa
 
 /* scenes: tiles with a thumbnail strip */
 .hero { grid-template-columns: minmax(0, 1fr) 340px; gap: 14px; margin-bottom: 22px; }
-.hero .stage { min-height: 290px; background: #141417; }
+/* the preview stages are lit from below by the devices on them */
+.hero .stage { min-height: 290px; background: radial-gradient(75% 55% at 50% 108%, color-mix(in srgb, var(--amb1) 20%, transparent), transparent 72%), #141417; }
 .hero .stage::before { display: none; }
 .hero .info { padding: 22px; gap: 12px; }
 .hero .info h2 { font-size: 24px; font-weight: 600; letter-spacing: 0; }
@@ -96,7 +100,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent) !importa
 .scene .meta2 h3 { font-size: 14px; font-weight: 600; text-shadow: none; }
 .scene .meta2 span { color: var(--muted); font-size: 11.5px; }
 .scene:hover { transform: none; box-shadow: none; border-color: #45454d; }
-.scene.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.scene.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent), 0 14px 32px -16px var(--glow); }
 .scene .playing { background: var(--accent); color: var(--accent-ink); border-radius: 4px; backdrop-filter: none; top: 10px; left: 10px; }
 .scene .playing .eq i { background: var(--accent-ink); }
 .scene .fav { border-radius: 6px; background: rgba(0, 0, 0, .45); backdrop-filter: none; }
@@ -115,7 +119,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent) !importa
 .param-group { font-size: 10.5px; letter-spacing: 1.4px; text-transform: uppercase; color: var(--dim); font-weight: 650; padding-top: 12px; border-top: 1px solid var(--line); }
 .pal-presets button { border-radius: 6px; background: var(--bg2); }
 .pal-presets button:hover, .pal-presets button.on { border-color: var(--accent); }
-.preview-stage { background: #141417; }
+.preview-stage { background: radial-gradient(80% 42% at 50% 104%, color-mix(in srgb, var(--amb3) 16%, transparent), transparent 72%), #141417; }
 .info-dot { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; border: 1px solid var(--line-2); color: var(--dim); font-size: 11px; cursor: help; text-transform: none; letter-spacing: 0; }
 
 /* devices */
@@ -278,6 +282,9 @@ input, textarea { caret-color: var(--accent); }
 .panel h4 > .btn, .panel h4 > .dim { margin-left: auto; }
 .panel h4 > .dim { text-transform: none; letter-spacing: .2px; }
 .steps svg { width: 13px; height: 13px; vertical-align: -2px; color: var(--accent); }
+
+/* range inputs may shrink in narrow columns (their intrinsic width pushed the value out of the card) */
+.range input[type=range] { min-width: 0; }
 
 /* numbers that update live must not jitter */
 #perfInfo, #fpsLbl, .nav .count, .master .val, .range output, .telemetry { font-variant-numeric: tabular-nums; }

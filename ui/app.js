@@ -338,6 +338,9 @@ function raf(t) {
   if (t - lastAmb > 400) { lastAmb = t; ambient(); updateSwatches(); }
   requestAnimationFrame(raf);
 }
+// room light: three live LED colours (--amb1..3) that the backdrop, the preview stages and the logo
+// pick up. Eased towards each new sample so fast effects do not make the UI flicker.
+const AMB = [null, null, null];
 function ambient() {
   const all = [];
   for (const k in BYTES) { const b = BYTES[k]; if (!b) continue; for (let i = 0; i < b.length; i += 3) all.push([b[i], b[i + 1], b[i + 2]]); }
@@ -346,7 +349,9 @@ function ambient() {
   for (let k = 0; k < 3; k++) {
     const part = all.slice(k * third, (k + 1) * third); if (!part.length) continue;
     const a = avg(part), m = Math.max(...a, 1), boost = m < 30 ? 0 : 255 / m;
-    root.setProperty('--amb' + (k + 1), `rgb(${a.map(v => Math.round(v * boost * .9)).join(',')})`);
+    const target = a.map(v => v * boost * .9);
+    const cur = AMB[k] = AMB[k] ? AMB[k].map((v, i) => v + (target[i] - v) * .45) : target;
+    root.setProperty('--amb' + (k + 1), `rgb(${cur.map(Math.round).join(',')})`);
   }
 }
 function updateChrome() {
